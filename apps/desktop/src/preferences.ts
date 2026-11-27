@@ -51,7 +51,7 @@ const LEGACY_DEFAULT_UI_FONT_FAMILY = '-apple-system, BlinkMacSystemFont, "Segoe
 const LEGACY_DEFAULT_TERMINAL_FONT_WEIGHT_BOLD = 700;
 
 export const defaultPreferences: AppPreferences = {
-  theme: "midnight",
+  theme: "black",
   accent: "cyan",
   uiFontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Microsoft YaHei", sans-serif',
   uiFontSize: 14,

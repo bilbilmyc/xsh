@@ -195,15 +195,38 @@ with sync_playwright() as playwright:
         expect(page.get_by_role("button", name="上传所选 1")).to_be_enabled()
 
     run("SFTP keyboard navigation, filtered multiselect and history", "sftp-browser", file_browser)
-    def workspace_tools(page):
-        app_menu = page.get_by_role("button", name="XSH 应用菜单")
-        app_menu.click()
-        categories = page.locator(".workbench-menu-categories")
-        categories.get_by_role("button", name="文件", exact=True).press("End")
-        categories.get_by_role("button", name="帮助", exact=True).press("ArrowRight")
-        expect(page.locator(".workbench-menu-items button").first).to_be_focused()
+    def top_menus(page):
+        bar = page.get_by_role("menubar", name="应用菜单")
+        titles = bar.get_by_role("menuitem")
+        expect(titles).to_have_text(["文件", "编辑", "查看", "工具", "选项", "窗口", "帮助"])
+        expect(page.locator(".workbench-titlebar")).to_have_css("background-color", "rgb(17, 17, 17)")
+        for width, height in [(980, 640), (1360, 900)]:
+            page.set_viewport_size({"width": width, "height": height})
+            boxes = [title.bounding_box() for title in titles.all()]
+            for left, right in zip(boxes, boxes[1:]):
+                assert left["y"] == right["y"] and left["x"] + left["width"] <= right["x"]
+            assert boxes[-1]["x"] + boxes[-1]["width"] <= page.locator(".quick-connect").bounding_box()["x"]
+            assert boxes[0]["y"] + boxes[0]["height"] <= page.locator(".workbench-tabs").bounding_box()["y"]
+            expect(bar.get_by_role("menuitem", name="帮助", exact=True)).to_be_in_viewport()
+        file = bar.get_by_role("menuitem", name="文件", exact=True)
+        help_title = bar.get_by_role("menuitem", name="帮助", exact=True)
+        file.press("End")
+        expect(help_title).to_be_focused()
+        help_title.press("ArrowDown")
+        expect(page.get_by_role("menu", name="帮助").get_by_role("menuitem").first).to_be_focused()
+        page.keyboard.press("ArrowRight")
+        expect(page.get_by_role("menu", name="文件").get_by_role("menuitem", name="新建会话…", exact=True)).to_be_focused()
         page.keyboard.press("Escape")
-        expect(app_menu).to_be_focused()
+        expect(file).to_be_focused()
+        expect(page.get_by_role("menu")).to_have_count(0)
+        file.click()
+        bar.get_by_role("menuitem", name="选项", exact=True).hover()
+        options = page.get_by_role("menu", name="选项")
+        expect(options.get_by_role("menuitemcheckbox", name="主题：纯黑")).to_be_checked()
+        page.locator(".workbench-brand").click()
+        expect(options).to_have_count(0)
+
+    def workspace_tools(page):
         page.keyboard.press("Control+Shift+k")
         search = page.get_by_role("combobox", name="搜索操作、标签或会话")
         expect(search).to_be_focused()
@@ -224,6 +247,13 @@ with sync_playwright() as playwright:
         terminal_input = page.locator(".xterm-helper-textarea")
         terminal_screen = page.locator(".terminal-pane.focused .xterm-screen")
         tools_button = page.get_by_role("button", name="终端操作", exact=True)
+        # xterm fits again after the initial cell measurement. Take the baseline
+        # once the grid fills the host, allowing room for its scrollbar.
+        page.wait_for_function("""() => {
+            const host = document.querySelector('.terminal-pane.focused .xterm-host');
+            const screen = host?.querySelector('.xterm-screen');
+            return host?.clientWidth > 0 && screen?.clientWidth >= host.clientWidth * 0.95;
+        }""")
         before_menu = terminal_screen.bounding_box()
         tools_button.click()
         menu = page.get_by_role("menu", name="终端操作")
@@ -355,6 +385,7 @@ with sync_playwright() as playwright:
         expect(label).to_have_value("")
         expect(command).to_have_value("")
 
+    run("top menus fit desktop widths, support keyboard navigation and default to black", "workspace-tools", top_menus)
     run("quick commands remain available offline, persist and send to the active terminal", "workspace-tools", quick_commands)
     run("workspace palette, Linux resources, single-host split and workspace restore", "workspace-tools", workspace_tools)
     run("queued direct desktop respects connection slots", "queued-direct", queued)

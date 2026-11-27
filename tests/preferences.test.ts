@@ -36,6 +36,17 @@ function installDocument() {
   return properties;
 }
 
+test("a fresh install uses the black workspace and terminal palette", () => {
+  (globalThis as { localStorage?: unknown }).localStorage = createStorage();
+  const properties = installDocument();
+  const preferences = loadPreferences();
+  applyPreferences(preferences);
+
+  assert.equal(document.documentElement.dataset.theme, "black");
+  assert.equal(properties.get("--bg-deep"), "#000000");
+  assert.equal(resolveTerminalTheme("xsh-dark", preferences.theme, preferences.terminalTheme).background, "#000000");
+});
+
 test("migrates legacy v1 preferences with SFTP policy defaults", () => {
   (globalThis as { localStorage?: unknown }).localStorage = createStorage({
     "xsh.preferences.v1": JSON.stringify({ theme: "graphite", terminalFontSize: 16 }),

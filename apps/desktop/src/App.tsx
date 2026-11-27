@@ -32,6 +32,7 @@ import { writeClipboardText } from "./clipboard";
 import type { BatchCommandRun, BatchCommandTarget } from "./components/BatchCommandModal";
 import { ContextMenu } from "./components/ContextMenu";
 import { MenuBar, type MenuBarMenu } from "./components/MenuBar";
+import xshIcon from "./assets/xsh-icon.svg";
 import { AppToolbar, type ToolbarGroup } from "./components/AppToolbar";
 import { QuickConnect } from "./components/QuickConnect";
 import { WelcomePanel } from "./components/WelcomePanel";
@@ -2070,7 +2071,15 @@ function App() {
   return (
     <main className="app-shell workbench">
       <header className="workbench-titlebar" data-tauri-drag-region>
+        <span className="workbench-brand" data-tauri-drag-region>
+          <img src={xshIcon} width="20" height="20" alt="" /><strong>XSH</strong>
+        </span>
         <MenuBar menus={menuBarMenus} />
+        <QuickConnect sessions={sessions} onOpen={openSession} onCreate={address => { openSshSessionEditor(); setQuickConnectAddress(address); }} />
+        <button className="workbench-icon-button" aria-label="工作区操作面板" title={IS_MACOS ? "工作区操作面板 (⌘⇧K)" : "工作区操作面板 (Ctrl+Shift+K)"} onClick={() => setPaletteVisible(true)}><Search size={17} /></button>
+        <WindowControls />
+      </header>
+      <div className="workbench-sessionbar" data-tauri-drag-region>
         {!sidebarVisible && <button className="workbench-icon-button" onClick={toggleSidebar} aria-label="显示会话管理器" title="显示会话管理器"><PanelLeftOpen size={17} /></button>}
         <div className="tab-bar workbench-tabs" data-tauri-drag-region>
           <div className="tabs-scroll" data-tauri-drag-region>
@@ -2148,10 +2157,7 @@ function App() {
             }}><Ellipsis size={17} /></button>}
           </div>}
         </div>
-        <QuickConnect sessions={sessions} onOpen={openSession} onCreate={address => { openSshSessionEditor(); setQuickConnectAddress(address); }} />
-        <button className="workbench-icon-button" aria-label="工作区操作面板" title={IS_MACOS ? "工作区操作面板 (⌘⇧K)" : "工作区操作面板 (Ctrl+Shift+K)"} onClick={() => setPaletteVisible(true)}><Search size={17} /></button>
-        <WindowControls />
-      </header>
+      </div>
 
       <div className={`workspace ${sidebarVisible ? "" : "sidebar-hidden"}`}>
         {sidebarVisible && <SessionSidebar
