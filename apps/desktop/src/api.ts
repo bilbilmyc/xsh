@@ -8,6 +8,7 @@ import type {
   ImportSummary,
   RemoteDesktopLaunch,
   RemoteDesktopProfile,
+  HostResources,
   RemoteDesktopWsBridge,
   RdpInput,
   RdpEvent,
@@ -104,6 +105,8 @@ export const api = {
     invoke<void>("stop_forward", { connectionId, forwardId }),
   listForwards: (connectionId: Uuid) =>
     invoke<ForwardInfo[]>("list_forwards", { connectionId }),
+  hostResources: (connectionId: Uuid) =>
+    invoke<HostResources>("host_resources", { connectionId }),
   diagnoseLocalPort: (bindHost: string, bindPort: number) =>
     invoke<LocalPortDiagnostic>("diagnose_local_port", { bindHost, bindPort }),
   getForwardHealth: (connectionId: Uuid, forwardId: Uuid) =>

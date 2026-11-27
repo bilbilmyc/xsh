@@ -595,6 +595,18 @@ async fn stop_forward(
 }
 
 #[tauri::command]
+async fn host_resources(
+    state: State<'_, AppState>,
+    connection_id: ConnectionId,
+) -> CommandResult<xsh_ssh::HostResources> {
+    state
+        .ssh
+        .host_resources(connection_id)
+        .await
+        .map_err(display_error)
+}
+
+#[tauri::command]
 async fn list_forwards(
     state: State<'_, AppState>,
     connection_id: ConnectionId,
@@ -2382,6 +2394,7 @@ pub fn run() {
             start_forward_profile,
             stop_forward,
             list_forwards,
+            host_resources,
             diagnose_local_port,
             get_forward_health,
             start_remote_desktop,

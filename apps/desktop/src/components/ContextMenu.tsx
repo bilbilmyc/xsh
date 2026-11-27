@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 const CONTEXT_MENU_GUTTER = 8;
@@ -8,6 +8,8 @@ export interface ContextMenuItem {
   onClick: () => void;
   danger?: boolean;
   separatorBefore?: boolean;
+  icon?: ReactNode;
+  shortcut?: string;
 }
 
 interface ContextMenuProps {
@@ -15,9 +17,12 @@ interface ContextMenuProps {
   y: number;
   items: ContextMenuItem[];
   onClose: () => void;
+  align?: "start" | "end";
+  className?: string;
+  label?: string;
 }
 
-export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
+export function ContextMenu({ x, y, items, onClose, align = "start", className, label }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -29,14 +34,14 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
     const rect = menu.getBoundingClientRect();
     const maxLeft = Math.max(CONTEXT_MENU_GUTTER, window.innerWidth - rect.width - CONTEXT_MENU_GUTTER);
     const maxTop = Math.max(CONTEXT_MENU_GUTTER, window.innerHeight - rect.height - CONTEXT_MENU_GUTTER);
-    const left = Math.max(CONTEXT_MENU_GUTTER, Math.min(x, maxLeft));
+    const left = Math.max(CONTEXT_MENU_GUTTER, Math.min(align === "end" ? x - rect.width : x, maxLeft));
     const preferredTop = y + rect.height + CONTEXT_MENU_GUTTER <= window.innerHeight
       ? y
       : y - rect.height;
     const top = Math.max(CONTEXT_MENU_GUTTER, Math.min(preferredTop, maxTop));
     setPosition({ left, top });
     menu.focus();
-  }, [x, y, items.length]);
+  }, [x, y, items.length, align]);
 
   useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {
@@ -85,7 +90,7 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
   return createPortal(
     <div
       ref={menuRef}
-      className="context-menu"
+      className={className ? `context-menu ${className}` : "context-menu"}
       style={{
         left: position?.left ?? x,
         top: position?.top ?? y,
@@ -95,6 +100,7 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
       onClick={(event) => event.stopPropagation()}
       tabIndex={-1}
       role="menu"
+      aria-label={label}
     >
       {items.map((item, index) => (
         <button
@@ -105,7 +111,9 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
           onMouseEnter={() => setActiveIndex(index)}
           role="menuitem"
         >
+          {item.icon}
           {item.label}
+          {item.shortcut && <kbd aria-hidden="true">{item.shortcut}</kbd>}
         </button>
       ))}
     </div>,

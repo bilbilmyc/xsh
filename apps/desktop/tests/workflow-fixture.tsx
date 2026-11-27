@@ -1,17 +1,32 @@
 // 仅由浏览器回归测试加载；使用实际组件，IPC 替换为确定性的本地夹具。
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
+import App from "../src/App";
+import { Terminal } from "@xterm/xterm";
 import { api } from "../src/api";
 import { RemoteDesktopPane } from "../src/components/RemoteDesktopPane";
+import { TerminalPane } from "../src/components/TerminalPane";
 import { SettingsModal } from "../src/components/SettingsModal";
+import { SftpPanel } from "../src/components/SftpPanel";
 import { DialogHost } from "../src/components/DialogHost";
 import { ModalFocusManager } from "../src/components/ModalFocusManager";
 import { applyPreferences, defaultPreferences, loadPreferences, savePreferences } from "../src/preferences";
-import { defaultTerminalProfile, type SavedSession } from "../src/types";
+import { defaultTerminalProfile, type RemoteEntry, type SavedSession } from "../src/types";
 import "../src/App.css";
 
 const scenario = new URLSearchParams(location.search).get("case") ?? "appearance";
-const qa = { connections: 0, disconnects: 0, desktops: 0, reads: 0, states: [] as string[], acknowledgements: [] as Array<{ id: string; bytes: number }>, drop: () => {}, output: () => {}, finishConnect: () => {} };
+const qa = {
+  connections: 0, disconnects: 0, desktops: 0, reads: 0, largestWrite: 0, clipboardWrites: 0,
+  states: [] as string[], acknowledgements: [] as Array<{ id: string; bytes: number }>,
+  drop: () => {}, output: () => {}, sendOutput: (_bytes: ArrayBuffer) => {}, finishConnect: () => {},
+};
+if (scenario.endsWith("terminal-flow")) {
+  const write = Terminal.prototype.write;
+  Terminal.prototype.write = function (data, callback) {
+    qa.largestWrite = Math.max(qa.largestWrite, data.length);
+    write.call(this, data, callback);
+  };
+}
 Object.assign(window, { __qa: qa, __TAURI_INTERNALS__: { transformCallback: () => 1, unregisterCallback() {}, invoke: async () => null } });
 const session: SavedSession = {
   id: "fixture", name: "回归测试桌面", kind: "remoteDesktop", groupId: null,
@@ -28,6 +43,7 @@ api.connectTerminal = async (_sessionId, _columns, _rows, channel) => {
   const id = `ssh-${++qa.connections}`;
   qa.drop = () => channel.onmessage({ type: "stateChanged", payload: "disconnected" });
   qa.output = () => channel.onmessage(new ArrayBuffer(1024));
+  qa.sendOutput = (bytes) => channel.onmessage(bytes);
   api.disconnectTerminal = async () => { qa.disconnects++; qa.drop(); };
   if (scenario === "cancel-connecting") await new Promise<void>((resolve) => { qa.finishConnect = resolve; });
   setTimeout(() => channel.onmessage({ type: "stateChanged", payload: "connected" }), 0);
@@ -38,6 +54,7 @@ api.startRdpDesktop = async () => `rdp-${++qa.desktops}`;
 api.closeRdpDesktop = async () => {};
 api.rdpDesktopInput = async () => {};
 api.terminalAcknowledgeOutput = async (id, bytes) => { qa.acknowledgements.push({ id, bytes }); };
+api.clipboardWrite = async () => { qa.clipboardWrites++; };
 api.listForwards = async () => [];
 api.listKnownHosts = async () => {
   if (++qa.reads === 1) throw new Error("模拟暂时读取失败");
@@ -46,10 +63,22 @@ api.listKnownHosts = async () => {
 
 function Fixture() {
   const [enabled, setEnabled] = useState(!scenario.startsWith("queued"));
+  const [visible, setVisible] = useState(true);
   const [preferences, setPreferences] = useState(loadPreferences);
   const [settings, setSettings] = useState(true);
   const [notice, setNotice] = useState("");
   applyPreferences(preferences);
+  if (scenario === "workspace-tools") return <App />;
+  if (scenario === "sftp-browser") return <SftpPanel session={session} expanded globalTransferConcurrency={2} onClose={() => {}} />;
+  if (scenario.endsWith("terminal-flow")) return <>
+    <button onClick={() => setVisible(!visible)}>切换终端可见性</button>
+    <button onClick={() => setEnabled(true)}>分配连接名额</button>
+    <div className="terminal-stage" style={{ height: 320 }}>
+      <TerminalPane session={{ ...session, kind: "ssh" }} visible={visible} focused={visible}
+        preferences={preferences} connectionEnabled={enabled} command={null}
+        onStateChange={(value) => { qa.states.push(value); }} onCommandResult={() => {}} />
+    </div>
+  </>;
   if (scenario === "security" || scenario === "appearance") return <>
     <button onClick={() => setSettings(true)}>重新打开设置</button><p role="status">{notice}</p>
     {settings && <SettingsModal preferences={preferences} initialSection={scenario} onToast={setNotice} onClose={() => setSettings(false)} onSave={(value) => { savePreferences(value); setPreferences(loadPreferences()); }} />}
@@ -60,6 +89,34 @@ function Fixture() {
       onStateChange={(value) => { qa.states.push(value); }} onConnectionChange={() => {}} onFocus={() => {}} onEditSession={() => {}} />
     <DialogHost />
   </>;
+}
+if (scenario === "sftp-browser") {
+  Object.assign(Reflect.get(window, "__TAURI_INTERNALS__"), { metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } } });
+  const item = (path: string, fileType: RemoteEntry["fileType"]): RemoteEntry => ({
+    path, name: path.split("/").pop()!, fileType, size: 128, modifiedAtUnix: null, permissions: null, owner: null, group: null,
+  });
+  api.connectSftp = async () => ({ status: "connected", connectionId: "files" });
+  api.localDownloadDirectory = async () => "/local";
+  api.listLocalDirectory = async () => [item("/local/a", "file"), item("/local/link", "symlink")];
+  api.sftpCanonicalize = async (_, path) => path === "." ? "/srv" : path;
+  api.sftpListDirectory = async (_, path) => {
+    if (path === "/srv") return [item("/srv/logs", "directory"), item("/srv/a.txt", "file"), item("/srv/b.txt", "file")];
+    if (path === "/srv/logs") return [];
+    throw new Error("目录不存在");
+  };
+  api.listTransfers = async () => ({ transfers: [], summary: { occupiedSlots: 0, globalLimit: 2, running: 0, queued: 0, paused: 0, cancelling: 0, aggregateDownloadBytesPerSecond: 0, aggregateUploadBytesPerSecond: 0 } });
+}
+if (scenario === "workspace-tools") {
+  Object.assign(Reflect.get(window, "__TAURI_INTERNALS__"), { metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } } });
+  api.listGroups = async () => [];
+  const host: SavedSession = { ...session, name: "验收主机", tags: ["staging"], kind: "ssh", remoteDesktop: null };
+  api.listSessions = async () => [host, ...Array.from({ length: 85 }, (_, i) => ({
+    ...host, id: `archive-${i}`, name: `归档主机 ${i + 1}`, tags: ["archive"],
+  }))];
+  api.hostResources = async () => {
+    if (++qa.reads === 1) throw new Error("模拟采样超时");
+    return { load: [0.1, 0.2, 0.3], memoryTotalKib: 2097152, memoryAvailableKib: 1048576, rootDiskPercent: 42 };
+  };
 }
 applyPreferences(defaultPreferences);
 createRoot(document.getElementById("root")!).render(<Fixture />);

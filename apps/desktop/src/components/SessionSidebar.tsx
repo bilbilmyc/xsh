@@ -9,9 +9,11 @@ import {
   Keyboard,
   Monitor,
   MoreHorizontal,
+  PanelLeftClose,
   Pencil,
+  Plus,
   Search,
-  Server,
+  SquareTerminal,
   Star,
   Trash2,
   X,
@@ -34,6 +36,7 @@ interface SessionSidebarProps {
   onDiagnose: (session: SavedSession) => void;
   onEdit: (session: SavedSession) => void;
   onCreateSession: () => void;
+  onCollapse?: () => void;
   onCreateRemoteDesktop: () => void;
   onCreateGroup: (parentId: string | null) => void;
   onDuplicate: (session: SavedSession) => void;
@@ -59,8 +62,6 @@ const MIN_SIDEBAR_WIDTH = 190;
 const MAX_SIDEBAR_WIDTH = 360;
 const RECENT_SESSIONS_STORAGE_KEY = "xsh.session-sidebar.recent.v1";
 const FAVORITES_EXPANDED_STORAGE_KEY = "xsh.session-sidebar.favorites-expanded";
-type SessionFilter = "all" | "favorite" | "open" | "failed";
-type SessionSort = "recent" | "name" | "status";
 
 export function SessionSidebar({
   groups,
@@ -72,6 +73,7 @@ export function SessionSidebar({
   onDiagnose,
   onEdit,
   onCreateSession,
+  onCollapse,
   onCreateRemoteDesktop,
   onCreateGroup,
   onDuplicate,
@@ -87,10 +89,6 @@ export function SessionSidebar({
 }: SessionSidebarProps) {
   const [query, setQuery] = useState("");
   const [favoritesExpanded, setFavoritesExpanded] = useState(() => window.localStorage.getItem(FAVORITES_EXPANDED_STORAGE_KEY) !== "false");
-  // Filter/sort stay as state defaults: the chip row was removed from the UI,
-  // but the filtering pipeline (search box, multi-select) still runs on "all".
-  const [sessionFilter] = useState<SessionFilter>("all");
-  const [sessionSort] = useState<SessionSort>("recent");
   // Recency only feeds the default sort; markSessionOpened keeps the ref in
   // sync and persists, so the setter-free state below never needs updating.
   const [recentSessions] = useState<Record<string, number>>(loadRecentSessions);
@@ -99,16 +97,16 @@ export function SessionSidebar({
   const [draggedSessionIds, setDraggedSessionIds] = useState<Set<string>>(new Set());
   const [dragOverGroupId, setDragOverGroupId] = useState<string | null>(null);
   const [selectedSessionIds, setSelectedSessionIds] = useState<Set<string>>(new Set());
-  const [selectionAnchorId, setSelectionAnchorId] = useState<string | null>(null);
+  const selectionAnchor = useRef<HTMLButtonElement | null>(null);
   const [multiSelectMode, setMultiSelectMode] = useState(false);
   const shortcutsId = useId();
   const [batchGroupId, setBatchGroupId] = useState("");
   const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth);
   const [isResizing, setIsResizing] = useState(false);
   const [dragFeedback, setDragFeedback] = useState<string | null>(null);
-  const [expanded, setExpanded] = useState<Set<string>>(
-    () => new Set(groups.map((group) => group.id)),
-  );
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const searchRef = useRef<HTMLInputElement>(null);
+  const treeRef = useRef<HTMLDivElement>(null);
   const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
   const pointerDraggedSessionIdsRef = useRef<string[]>([]);
   const pointerDragActiveRef = useRef(false);
@@ -137,14 +135,6 @@ export function SessionSidebar({
     if (doubleClickStateRef.current) window.clearTimeout(doubleClickStateRef.current.timer);
     doubleClickStateRef.current = null;
   }, []);
-
-  useEffect(() => {
-    setExpanded((current) => {
-      const next = new Set(current);
-      groups.forEach((group) => next.add(group.id));
-      return next;
-    });
-  }, [groups]);
 
   useEffect(() => {
     const validIds = new Set(sessions.map((session) => session.id));
@@ -177,34 +167,18 @@ export function SessionSidebar({
 
   const normalizedQuery = query.trim().toLowerCase();
   const visibleSessions = useMemo(() => {
+    const terms = normalizedQuery.split(/\s+/).filter(Boolean);
     const filtered = sessions.filter((session) => {
-      if (normalizedQuery && ![session.name, session.host, session.username, ...session.tags].some((value) =>
-        value.toLowerCase().includes(normalizedQuery),
-      )) return false;
-      const activity = activityBySessionId[session.id];
-      if (sessionFilter === "favorite" && !session.favorite) return false;
-      if (sessionFilter === "open" && !(activity?.openTabs > 0)) return false;
-      if (sessionFilter === "failed" && !(activity?.failed > 0 || activity?.disconnected > 0)) return false;
-      return true;
+      if (!terms.length) return true;
+      const text = [session.name, sessionEndpoint(session), session.remoteDesktop?.targetHost, ...session.tags].join(" ").toLowerCase();
+      return terms.every(term => text.includes(term));
     });
     return filtered.sort((left, right) => {
-      if (sessionSort === "name") return left.name.localeCompare(right.name, "zh-CN");
-      if (sessionSort === "status") {
-        const stateRank = (session: SavedSession) => {
-          const activity = activityBySessionId[session.id];
-          if (activity?.failed) return 0;
-          if (activity?.connecting || activity?.reconnecting) return 1;
-          if (activity?.connected) return 2;
-          if (activity?.openTabs) return 3;
-          return 4;
-        };
-        return stateRank(left) - stateRank(right) || left.name.localeCompare(right.name, "zh-CN");
-      }
       return (recentSessions[right.id] ?? 0) - (recentSessions[left.id] ?? 0)
         || Number(right.favorite) - Number(left.favorite)
         || left.name.localeCompare(right.name, "zh-CN");
     });
-  }, [activityBySessionId, normalizedQuery, recentSessions, sessionFilter, sessionSort, sessions]);
+  }, [normalizedQuery, recentSessions, sessions]);
 
   const markSessionOpened = (session: SavedSession, options?: { forceNew?: boolean }) => {
     // Persist recency for the next launch, but keep the current sidebar order
@@ -217,7 +191,7 @@ export function SessionSidebar({
   };
 
   const toggleGroup = (groupId: string) => {
-    setExpanded((current) => {
+    setCollapsed((current) => {
       const next = new Set(current);
       if (next.has(groupId)) next.delete(groupId);
       else next.add(groupId);
@@ -416,7 +390,7 @@ export function SessionSidebar({
 
   const clearSelection = () => {
     setSelectedSessionIds(new Set());
-    setSelectionAnchorId(null);
+    selectionAnchor.current = null;
   };
 
   const exitMultiSelectMode = () => {
@@ -424,10 +398,21 @@ export function SessionSidebar({
     clearSelection();
   };
 
+  const sessionRows = () => Array.from(treeRef.current?.querySelectorAll<HTMLButtonElement>("button[data-session-id]") ?? []);
   const selectAllVisible = () => {
-    const visibleIds = visibleSessions.map((candidate) => candidate.id);
-    setSelectedSessionIds(new Set(visibleIds));
-    setSelectionAnchorId(visibleIds.length > 0 ? visibleIds[visibleIds.length - 1] : null);
+    const rows = sessionRows();
+    setSelectedSessionIds(new Set(rows.map(row => row.dataset.sessionId!)));
+    selectionAnchor.current = rows[0] ?? null;
+  };
+
+  const selectRange = (row: HTMLButtonElement, additive: boolean) => {
+    const rows = sessionRows();
+    const end = rows.indexOf(row);
+    if (end < 0) return;
+    let start = selectionAnchor.current ? rows.indexOf(selectionAnchor.current) : -1;
+    if (start < 0) { start = end; selectionAnchor.current = row; }
+    const range = rows.slice(Math.min(start, end), Math.max(start, end) + 1).map(item => item.dataset.sessionId!);
+    setSelectedSessionIds(current => new Set(additive ? [...current, ...range] : range));
   };
 
   const handleGroupClick = (event: React.MouseEvent, groupId: string) => {
@@ -491,45 +476,74 @@ export function SessionSidebar({
   };
 
   const handleSidebarKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    const target = event.target as HTMLElement;
+    if (target === searchRef.current && event.key === "Escape" && query) {
+      event.preventDefault();
+      event.stopPropagation();
+      setQuery("");
+      clearSelection();
+      return;
+    }
     if (event.key === "Escape" && (selectedSessionIds.size > 0 || multiSelectMode)) {
       event.preventDefault();
       if (multiSelectMode) exitMultiSelectMode();
       else clearSelection();
       return;
     }
-    const target = event.target as HTMLElement;
     const isTextInput = target instanceof HTMLInputElement
       || target instanceof HTMLTextAreaElement
       || target instanceof HTMLSelectElement
       || target.isContentEditable;
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "a" && !isTextInput) {
       event.preventDefault();
-      const visibleIds = visibleSessions.map((candidate) => candidate.id);
-      setSelectedSessionIds(new Set(visibleIds));
-      setSelectionAnchorId(visibleIds.length > 0 ? visibleIds[visibleIds.length - 1] : null);
+      selectAllVisible();
+      return;
     }
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const inTree = treeRef.current?.contains(target);
+    if (!inTree && target !== searchRef.current) return;
+    if (inTree && event.key === "/") {
+      event.preventDefault(); searchRef.current?.focus(); searchRef.current?.select(); return;
+    }
+    if (isTextInput && event.key !== "ArrowDown") return;
+    const nodes = Array.from(treeRef.current?.querySelectorAll<HTMLButtonElement>(".group-toggle, .session-row, .sidebar-favorites-toggle") ?? []);
+    const index = nodes.indexOf(target as HTMLButtonElement);
+    let next: HTMLButtonElement | undefined;
+    if (event.key === "ArrowDown") next = nodes[Math.min(index + 1, nodes.length - 1)];
+    else if (event.key === "ArrowUp") next = nodes[Math.max(0, index - 1)];
+    else if (event.key === "Home") next = nodes[0];
+    else if (event.key === "End") next = nodes[nodes.length - 1];
+    else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      const expanded = target.getAttribute("aria-expanded");
+      if (expanded !== null && ((event.key === "ArrowLeft") === (expanded === "true"))) {
+        event.preventDefault(); target.click(); return;
+      }
+      if (event.key === "ArrowLeft") next = target.closest(".group-children")?.parentElement?.querySelector<HTMLButtonElement>(".group-toggle") ?? undefined;
+      else if (expanded === "true") next = nodes[index + 1];
+    }
+    if (!next) return;
+    event.preventDefault();
+    if (event.shiftKey && next.dataset.sessionId) {
+      if (!selectionAnchor.current && target instanceof HTMLButtonElement && target.dataset.sessionId) selectionAnchor.current = target;
+      selectRange(next, false);
+    }
+    next.focus();
   };
 
-  const handleSessionClick = (event: React.MouseEvent, session: SavedSession) => {
+  const handleSessionClick = (event: React.MouseEvent<HTMLButtonElement>, session: SavedSession) => {
     if (suppressNextClickRef.current) {
       suppressNextClickRef.current = false;
       event.preventDefault();
       return;
     }
+    event.currentTarget.focus({ preventScroll: true });
     const additive = event.metaKey || event.ctrlKey;
     if (event.shiftKey) {
-      const anchorIndex = visibleSessions.findIndex((candidate) => candidate.id === selectionAnchorId);
-      const targetIndex = visibleSessions.findIndex((candidate) => candidate.id === session.id);
-      if (anchorIndex >= 0 && targetIndex >= 0) {
-        const [start, end] = anchorIndex <= targetIndex ? [anchorIndex, targetIndex] : [targetIndex, anchorIndex];
-        const range = visibleSessions.slice(start, end + 1).map((candidate) => candidate.id);
-        setSelectedSessionIds((current) => new Set(additive || multiSelectMode ? [...current, ...range] : range));
-      } else {
-        setSelectedSessionIds(new Set([session.id]));
-      }
-      setSelectionAnchorId(session.id);
+      selectRange(event.currentTarget, additive);
       return;
     }
+    selectionAnchor.current = event.currentTarget;
     if (additive || multiSelectMode) {
       setSelectedSessionIds((current) => {
         const next = new Set(current);
@@ -537,12 +551,10 @@ export function SessionSidebar({
         else next.add(session.id);
         return next;
       });
-      setSelectionAnchorId(session.id);
       return;
     }
     if (selectedSessionIds.size > 0) {
       setSelectedSessionIds(new Set([session.id]));
-      setSelectionAnchorId(session.id);
       return;
     }
     // The first click opens/focuses immediately. The native double-click
@@ -584,30 +596,33 @@ export function SessionSidebar({
     const activity = activityBySessionId[session.id];
     const activityState = primaryActivityState(activity);
     const activityDescription = formatActivitySummary(activity);
+    const address = sessionEndpoint(session);
     const isSelected = selectedSessionIds.has(session.id);
     return (
     <button
       key={session.id}
+      data-session-id={session.id}
       className={`session-row ${multiSelectMode ? "selecting" : ""} ${activeSessionId === session.id ? "active" : ""} ${isSelected ? "selected" : ""} ${draggedSessionIds.has(session.id) ? "dragging" : ""}`}
       onPointerDown={(event) => beginPointerDrag(event, session)}
       onClick={(event) => handleSessionClick(event, session)}
       onDoubleClick={(event) => handleSessionDoubleClick(event, session)}
       onContextMenu={(event) => showSessionMenu(event, session)}
       aria-pressed={isSelected}
-      aria-label={`${session.name}，${session.kind === "remoteDesktop" && session.remoteDesktop?.transport === "direct"
-        ? `${session.remoteDesktop.kind === "vnc" ? "VNC" : "RDP"} 直连 · ${session.remoteDesktop.targetHost}:${session.remoteDesktop.targetPort ?? (session.remoteDesktop.kind === "vnc" ? 5900 : 3389)}`
-        : `${session.username}@${session.host}:${session.port}`}${activityDescription ? `，${activityDescription}` : ""}`}
-      title={`${session.name}\n${session.username}@${session.host}:${session.port}\n${activityDescription}${session.environment ? `\n环境：${({ production: "生产", staging: "预发布", development: "开发" } as Record<string, string>)[session.environment] ?? session.environment}` : ""}`}
+      aria-label={`${session.name}，${address}，${activityDescription}`}
+      title={`${session.name}\n${address}\n${activityDescription}${session.environment ? `\n环境：${({ production: "生产", staging: "预发布", development: "开发" } as Record<string, string>)[session.environment] ?? session.environment}` : ""}`}
     >
       {multiSelectMode && (
         <span className={`row-checkbox ${isSelected ? "checked" : ""}`} aria-hidden="true">
           {isSelected && <Check size={12} />}
         </span>
       )}
-      <span className={`session-status-dot ${activityState}`} title={SESSION_ACTIVITY_LABELS[activityState]} aria-hidden="true" />
-      {session.kind === "remoteDesktop" ? <Monitor size={14} className="session-kind-icon" /> : <Server size={14} />}
+      <span className="host-symbol" data-protocol={session.kind} style={{ color: session.color || undefined }} aria-hidden="true">
+        {session.kind === "remoteDesktop" ? <Monitor size={16} /> : <SquareTerminal size={16} />}
+        {activityState !== "idle" && <span className={`session-status-dot ${activityState}`} title={SESSION_ACTIVITY_LABELS[activityState]} />}
+      </span>
       <span className="session-row-copy">
         <strong>{session.name}</strong>
+        <small>{address}</small>
       </span>
       <span className="session-row-indicators" aria-hidden="true">
         {activity?.openTabs > 1 && <span className="session-tab-count">{activity.openTabs}</span>}
@@ -620,14 +635,12 @@ export function SessionSidebar({
   const renderGroup = (group: SessionGroup, depth = 0): React.ReactNode => {
     const children = groups.filter((candidate) => candidate.parentId === group.id);
     const groupSessions = visibleSessions.filter((session) => session.groupId === group.id);
-    const isExpanded = expanded.has(group.id) || Boolean(normalizedQuery);
-    if (normalizedQuery && groupSessions.length === 0 && children.length === 0) return null;
+    const isExpanded = !collapsed.has(group.id);
     return (
       <div key={group.id} className="group-block">
         <div
           className={`group-row xsh-group-drop-target ${dragOverGroupId === group.id ? "drag-over" : ""}`}
           data-xsh-drop-group={group.id}
-          style={{ paddingLeft: 10 + depth * 12 }}
           onDragOver={(event) => handleGroupDragOver(event, group.id)}
           onDragEnter={(event) => handleGroupDragEnter(event, group.id)}
           onPointerEnter={(event) => handlePointerDragEnter(event, group.id)}
@@ -649,9 +662,6 @@ export function SessionSidebar({
             <Folder size={14} style={{ color: group.color ?? undefined }} />
             <span>{group.name}</span>
           </button>
-          <button className="group-add" onClick={() => onCreateGroup(group.id)} title="新建子目录">
-            <FolderPlus size={13} />
-          </button>
           <button className="group-more" onClick={(event) => showGroupMenu(event, group)} title="目录操作">
             <MoreHorizontal size={13} />
           </button>
@@ -660,7 +670,7 @@ export function SessionSidebar({
           <div
             className={`group-children xsh-group-drop-target ${dragOverGroupId === group.id ? "drag-over" : ""}`}
             data-xsh-drop-group={group.id}
-            style={{ paddingLeft: `${Math.min(30, (depth + 1) * 8)}px` }}
+            style={depth > 2 ? { marginLeft: 0 } : undefined}
             onDragOver={(event) => handleGroupDragOver(event, group.id)}
             onDragEnter={(event) => handleGroupDragEnter(event, group.id)}
             onPointerEnter={(event) => handlePointerDragEnter(event, group.id)}
@@ -720,35 +730,34 @@ export function SessionSidebar({
   return (
     <aside
       ref={asideRef}
-      className={`session-sidebar ${isResizing ? "resizing" : ""}`}
+      className={`session-sidebar host-library ${isResizing ? "resizing" : ""}`}
       style={{ width: `${sidebarWidth}px` }}
       onKeyDown={handleSidebarKeyDown}
     >
+      <header className="host-library-header">
+        <h2>会话</h2>
+        <button type="button" className="host-create" aria-label="新建 SSH 会话" onClick={onCreateSession}><Plus size={14} />新建</button>
+        {onCollapse && <button type="button" className="host-collapse" aria-label="收起会话侧栏" title="收起会话侧栏" onClick={onCollapse}><PanelLeftClose size={16} /></button>}
+      </header>
       <div className="sidebar-controls">
-        <div className="sidebar-search">
-          <Search size={14} />
+        <div className="host-search">
+          <Search size={15} />
           <input
+            ref={searchRef}
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="筛选会话"
+            onChange={(e) => { setQuery(e.target.value); clearSelection(); }}
+            placeholder="搜索会话…"
             aria-label="筛选已保存会话"
             title="仅筛选本地已保存会话，支持名称、主机、用户和标签"
           />
-          <button
-            className={`multi-select-toggle ${multiSelectMode ? "active" : ""}`}
-            onClick={() => (multiSelectMode ? exitMultiSelectMode() : setMultiSelectMode(true))}
-            title={multiSelectMode ? "退出多选（Esc）" : "多选会话，批量删除 / 移动 / 收藏"}
-            aria-pressed={multiSelectMode}
-          >
-            <ListChecks size={13} />
-          </button>
+          {query ? <button type="button" aria-label="清空会话搜索" onClick={() => { setQuery(""); clearSelection(); searchRef.current?.focus(); }}><X size={13} /></button> : <kbd aria-hidden="true">/</kbd>}
         </div>
         {(multiSelectMode || selectedSessions.length > 0) && (
           <div className="session-batch-toolbar" aria-label="会话批量操作">
             <strong role="status">{selectedSessions.length} 已选</strong>
             <button onClick={selectAllVisible} title="全选当前列表" aria-label="全选当前列表"><ListChecks size={13} /></button>
             <select
-              value={batchGroupId}
+              disabled={!selectedSessions.length} value={batchGroupId}
               title="批量移动到目录"
               aria-label="批量移动到目录"
               onChange={(event) => {
@@ -762,16 +771,16 @@ export function SessionSidebar({
               <option value="__ungrouped__">未分类</option>
               {groups.map((group) => <option key={group.id} value={group.id}>{groupPathLabel(group, groups)}</option>)}
             </select>
-            <button onClick={() => onBatchEdit(selectedSessions)} title="批量编辑" aria-label="批量编辑"><Pencil size={13} /></button>
-            <button onClick={() => void onSetFavorite(selectedSessions, true)} title="批量收藏" aria-label="批量收藏"><Star size={13} /></button>
-            <button onClick={() => void onSetFavorite(selectedSessions, false)} title="批量取消收藏" aria-label="批量取消收藏"><Star size={13} fill="currentColor" /></button>
-            <button className="danger" onClick={() => void onDeleteSessions(selectedSessions)} title="批量删除" aria-label="批量删除"><Trash2 size={13} /></button>
+            <button disabled={!selectedSessions.length} onClick={() => onBatchEdit(selectedSessions)} title="批量编辑" aria-label="批量编辑"><Pencil size={13} /></button>
+            <button disabled={!selectedSessions.length} onClick={() => void onSetFavorite(selectedSessions, true)} title="批量收藏" aria-label="批量收藏"><Star size={13} /></button>
+            <button disabled={!selectedSessions.length} onClick={() => void onSetFavorite(selectedSessions, false)} title="批量取消收藏" aria-label="批量取消收藏"><Star size={13} fill="currentColor" /></button>
+            <button className="danger" disabled={!selectedSessions.length} onClick={() => void onDeleteSessions(selectedSessions)} title="批量删除" aria-label="批量删除"><Trash2 size={13} /></button>
             <button onClick={() => (multiSelectMode ? exitMultiSelectMode() : clearSelection())} title={multiSelectMode ? "退出多选（Esc）" : "清除选择"} aria-label={multiSelectMode ? "退出多选" : "清除选择"}><X size={13} /></button>
           </div>
         )}
       </div>
-      <div className="session-tree" tabIndex={0} aria-label="会话列表" onContextMenu={showSidebarMenu}>
-        {favorites.length > 0 && (
+      <div className="session-tree" ref={treeRef} tabIndex={0} aria-label="会话列表" onContextMenu={showSidebarMenu}>
+        {!normalizedQuery && favorites.length > 0 && (
           <section className="sidebar-section">
             <div className="sidebar-section-title">
               <button
@@ -793,11 +802,12 @@ export function SessionSidebar({
         )}
         <section className="sidebar-section">
           <div className="sidebar-section-title">
-            <span>会话目录</span>
-            <button onClick={() => onCreateGroup(null)} title="新建目录"><FolderPlus size={14} /></button>
+            <span>{normalizedQuery ? "搜索结果" : "已保存"}</span>
+            <button type="button" aria-label="多选会话" title={multiSelectMode ? "退出多选（Esc）" : "多选会话"} aria-pressed={multiSelectMode} onClick={() => multiSelectMode ? exitMultiSelectMode() : setMultiSelectMode(true)}><ListChecks size={15} /></button>
+            {!normalizedQuery && <button type="button" onClick={() => onCreateGroup(null)} title="新建目录" aria-label="新建目录"><FolderPlus size={14} /></button>}
           </div>
-          {roots.map((group) => renderGroup(group))}
-          {(ungrouped.length > 0 || draggedSessionId !== null) && (
+          {normalizedQuery ? visibleSessions.map(sessionRow) : roots.map((group) => renderGroup(group))}
+          {!normalizedQuery && (ungrouped.length > 0 || draggedSessionId !== null) && (
             <div
               className={`ungrouped-block xsh-group-drop-target ${dragOverGroupId === "__ungrouped__" ? "drag-over" : ""}`}
               data-xsh-drop-group="__ungrouped__"
@@ -817,7 +827,7 @@ export function SessionSidebar({
               onDragLeave={() => setDragOverGroupId((current) => current === "__ungrouped__" ? null : current)}
               onDrop={(event) => moveDraggedSession(event, null)}
             >
-              <div
+              {(groups.length > 0 || draggedSessionId !== null) && <div
                 className="ungrouped-title"
                 onDragOver={(event) => handleGroupDragOver(event, "__ungrouped__")}
                 onDragEnter={(event) => handleGroupDragEnter(event, "__ungrouped__")}
@@ -825,11 +835,14 @@ export function SessionSidebar({
                 onDrop={(event) => moveDraggedSession(event, null)}
               >
                 未分类
-              </div>
+              </div>}
               {ungrouped.map((session) => sessionRow(session))}
             </div>
           )}
-          {visibleSessions.length === 0 && <div className="sidebar-empty">没有匹配的会话</div>}
+          {visibleSessions.length === 0 && <div className="host-library-empty">
+            <span>{normalizedQuery ? "没有匹配的会话" : "尚未保存会话"}</span>
+            <button type="button" onClick={normalizedQuery ? () => { setQuery(""); searchRef.current?.focus(); } : onCreateSession}>{normalizedQuery ? "清空搜索" : "添加 SSH 会话"}</button>
+          </div>}
         </section>
       </div>
       <footer className={`sidebar-footer ${dragFeedback ? "has-feedback" : ""}`} aria-label="会话列表状态">
@@ -849,7 +862,7 @@ export function SessionSidebar({
             <div><dt>右键</dt><dd>连接与批量操作</dd></div>
             <div><dt>拖动会话</dt><dd>移动到目录</dd></div>
           </dl>
-          <p>点击筛选框右侧的多选按钮，可批量移动、编辑或删除会话。</p>
+          <p>↑ ↓ 浏览，← → 折叠或展开目录，Enter 打开会话，/ 搜索。</p>
         </div>
       </footer>
       {contextTarget && (
@@ -891,6 +904,14 @@ function groupPathLabel(group: SessionGroup, groups: SessionGroup[]): string {
     parentId = parent.parentId;
   }
   return names.join(" / ");
+}
+
+function sessionEndpoint(session: SavedSession): string {
+  const desktop = session.remoteDesktop;
+  if (session.kind === "remoteDesktop" && desktop?.transport === "direct") {
+    return `${desktop.kind.toUpperCase()} · ${desktop.targetHost}:${desktop.targetPort ?? (desktop.kind === "vnc" ? 5900 : 3389)}`;
+  }
+  return `${session.username}@${session.host}:${session.port}`;
 }
 
 function clampSidebarWidth(width: number): number {

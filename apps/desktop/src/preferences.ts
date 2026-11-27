@@ -1,5 +1,5 @@
 import type { SftpTransferPolicy } from "./types";
-import { getTheme, getThemeTokens, isAppTheme, isTerminalTheme, type AppTheme, type TerminalTheme } from "./themes.ts";
+import { getTheme, getThemeTokens, isAppTheme, isTerminalTheme, resolveAppTheme, type ThemePreference, type TerminalTheme } from "./themes.ts";
 import { DEFAULT_TERMINAL_FONT_FAMILY } from "./terminal-fonts.ts";
 
 export type { AppTheme } from "./themes.ts";
@@ -8,7 +8,7 @@ export type RightClickAction = "paste" | "menu";
 export type TerminalShortcutMode = "platform-safe" | "remote-first";
 
 export interface AppPreferences {
-  theme: AppTheme;
+  theme: ThemePreference;
   accent: AccentColor;
   uiFontFamily: string;
   uiFontSize: number;
@@ -136,15 +136,15 @@ export function savePreferences(preferences: AppPreferences): AppPreferences {
   return normalized;
 }
 
-export function applyPreferences(preferences: AppPreferences) {
+export function applyPreferences(preferences: AppPreferences, effectiveTheme = resolveAppTheme(preferences.theme)) {
   const root = document.documentElement;
-  root.dataset.theme = preferences.theme;
+  root.dataset.theme = effectiveTheme;
   root.dataset.accent = preferences.accent;
-  const theme = getTheme(preferences.theme);
+  const theme = getTheme(effectiveTheme);
   root.dataset.palette = theme.extended ? "extended" : "classic";
   root.dataset.scheme = theme.scheme;
-  for (const [property, value] of Object.entries(getThemeTokens(preferences.theme, preferences.accent))) {
-    root.style.setProperty(property, theme.extended ? value : "");
+  for (const [property, value] of Object.entries(getThemeTokens(effectiveTheme, preferences.accent))) {
+    root.style.setProperty(property, value);
   }
   root.style.setProperty("--ui-font-family", preferences.uiFontFamily);
   root.style.setProperty("--ui-font-size", `${preferences.uiFontSize}px`);
@@ -166,7 +166,7 @@ export function normalizePreferences(preferences: AppPreferences): AppPreference
   );
   return {
     ...preferences,
-    theme: isAppTheme(preferences.theme) ? preferences.theme : defaultPreferences.theme,
+    theme: preferences.theme === "system" || isAppTheme(preferences.theme) ? preferences.theme : defaultPreferences.theme,
     terminalTheme: isTerminalTheme(preferences.terminalTheme) ? preferences.terminalTheme : defaultPreferences.terminalTheme,
     accent: ["cyan", "blue", "green", "orange", "purple"].includes(preferences.accent) ? preferences.accent : defaultPreferences.accent,
     uiFontSize: clamp(Number(preferences.uiFontSize), UI_FONT_MIN, UI_FONT_MAX, defaultPreferences.uiFontSize),

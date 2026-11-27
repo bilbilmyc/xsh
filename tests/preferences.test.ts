@@ -8,7 +8,7 @@ import {
   savePreferences,
   toSftpTransferPolicy,
 } from "../apps/desktop/src/preferences.ts";
-import { getTheme, getThemeTokens, TERMINAL_THEMES, THEME_IDS } from "../apps/desktop/src/themes.ts";
+import { getTheme, getThemeTokens, resolveTerminalTheme, TERMINAL_THEMES, THEME_IDS } from "../apps/desktop/src/themes.ts";
 
 afterEach(() => {
   delete (globalThis as { document?: unknown }).document;
@@ -181,7 +181,7 @@ test("saving explicit terminal fonts and weights does not trigger legacy migrati
   }
 });
 
-test("extended themes apply complete palette tokens and clear them when returning to a classic theme", () => {
+test("classic and extended themes apply the accent and preview colors to the workspace", () => {
   const properties = installDocument();
   for (const theme of ["nord", "forest", "sand", "ivory"] as const) {
     applyPreferences({ ...defaultPreferences, theme, accent: "purple" });
@@ -193,5 +193,26 @@ test("extended themes apply complete palette tokens and clear them when returnin
   applyPreferences({ ...defaultPreferences, theme: "graphite" });
   assert.equal(document.documentElement.dataset.palette, "classic");
   assert.equal(document.documentElement.dataset.scheme, "dark");
-  for (const property of Object.keys(getThemeTokens("graphite"))) assert.equal(properties.get(property), "");
+  for (const [property, value] of Object.entries(getThemeTokens("graphite"))) assert.equal(properties.get(property), value);
+});
+
+test("system appearance persists independently of the current OS colors", (context) => {
+  const properties = installDocument();
+  (globalThis as { localStorage?: unknown }).localStorage = createStorage();
+  let light = true;
+  Object.defineProperty(globalThis, "matchMedia", {
+    configurable: true, value: () => ({ matches: light }),
+  });
+  context.after(() => Reflect.deleteProperty(globalThis, "matchMedia"));
+  const saved = savePreferences({ ...defaultPreferences, theme: "system", accent: "purple" });
+  assert.equal(loadPreferences().theme, "system");
+  for (const expected of ["light", "midnight"] as const) {
+    applyPreferences(saved);
+    assert.equal(document.documentElement.dataset.theme, expected);
+    assert.equal(properties.get("--accent"), getThemeTokens(expected, "purple")["--accent"]);
+    assert.deepEqual(resolveTerminalTheme("xsh-dark", "system"), getTheme(expected).terminal);
+    light = false;
+  }
+  applyPreferences({ ...saved, theme: "light" });
+  assert.equal(document.documentElement.dataset.theme, "light");
 });

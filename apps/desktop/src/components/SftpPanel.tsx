@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Channel } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   ArrowDownToLine,
+  ArrowLeft,
+  ArrowRight,
   ArrowUp,
   ArrowUpFromLine,
   ChevronDown,
@@ -41,12 +43,13 @@ import {
   isTransferOwnedByConnection,
 } from "../sftp-transfer-scope";
 import { SftpTransferStore, matchesTransferFilter, sortTransfersForDisplay, transferFilterCounts, type TransferFilter } from "../transfer-queue";
-import { browseRemoteEntries, remoteBreadcrumbs, selectBrowserPaths, type SftpSort, type SftpSortField } from "../sftp-browser";
+import { browseRemoteEntries, remoteBreadcrumbs, visitDirectory, type DirectoryHistory, type SftpSort, type SftpSortField } from "../sftp-browser";
 import type { RemoteEntry, SavedSession, TransferEvent } from "../types";
 import "./SftpPanel.css";
 import { directoryWorkspaceKey, loadDirectoryWorkspace, rememberDirectory, saveDirectoryWorkspace, toggleDirectoryBookmark, type DirectoryWorkspace } from "../directory-workspace";
 import { localParentDirectory } from "../transfer-queue";
 import { LocalDirectoryPane } from "./LocalDirectoryPane";
+import { FileEntryList, handleFileFilterKey } from "./FileEntryList";
 
 interface SftpPanelProps {
   session: SavedSession;
@@ -87,7 +90,9 @@ export function SftpPanel({ session, globalTransferConcurrency, onClose, onToast
   const [pathInput, setPathInput] = useState(path);
   const [entries, setEntries] = useState<RemoteEntry[]>([]);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
-  const [anchorPath, setAnchorPath] = useState<string | null>(null);
+  const [history, setHistory] = useState<DirectoryHistory>({ paths: [], index: -1 });
+  const addressInput = useRef<HTMLInputElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
   const [filterQuery, setFilterQuery] = useState("");
   const [showHidden, setShowHidden] = useState(true);
   const [sort, setSort] = useState<SftpSort>({ field: "name", descending: false });
@@ -133,7 +138,7 @@ export function SftpPanel({ session, globalTransferConcurrency, onClose, onToast
   const pathRef = useRef(path);
   pathRef.current = path;
   const loadEpochRef = useRef(0);
-  const requestedPathRef = useRef(path);
+  const requestedLocation = useRef<{ path: string; historyIndex?: number }>({ path });
   const remoteListRef = useRef<HTMLDivElement>(null);
   const uploadQueueCancelEpochRef = useRef(0);
   const activeUploadCountRef = useRef(0);
@@ -159,22 +164,28 @@ export function SftpPanel({ session, globalTransferConcurrency, onClose, onToast
     selectedEntries.length > selectedDirectoryCount ? formatBytes(selectedEntries.filter((entry) => entry.fileType !== "directory").reduce((sum, entry) => sum + entry.size, 0)) : "",
     selectedDirectoryCount > 0 ? `${selectedDirectoryCount} 个目录` : "",
   ].filter(Boolean).join(" + ");
-  const load = async (id: string, target: string) => {
+  const load = async (id: string, target: string, historyIndex?: number) => {
     const epoch = ++loadEpochRef.current;
-    requestedPathRef.current = target;
+    requestedLocation.current = { path: target, historyIndex };
     setLoading(true);
     setError(null);
     try {
       const canonical = await api.sftpCanonicalize(id, target);
+      if (epoch !== loadEpochRef.current || activeConnectionRef.current !== id) return;
       const nextEntries = await api.sftpListDirectory(id, canonical);
       if (epoch !== loadEpochRef.current || activeConnectionRef.current !== id) return;
       setPath(canonical);
       setPathInput(canonical);
       setEntries(nextEntries);
       commitWorkspace((current) => rememberDirectory(current, canonical));
-      setFilterQuery("");
-      setSelectedPaths(new Set());
-      setAnchorPath(null);
+      setHistory((current) => visitDirectory(current, canonical, historyIndex));
+      if (canonical !== pathRef.current) {
+        setFilterQuery("");
+        setSelectedPaths(new Set());
+        if (remoteListRef.current) remoteListRef.current.scrollTop = 0;
+      } else {
+        setSelectedPaths((current) => new Set(nextEntries.filter((item) => current.has(item.path)).map((item) => item.path)));
+      }
     } catch (caught) {
       if (epoch === loadEpochRef.current && activeConnectionRef.current === id) setError(String(caught));
     } finally {
@@ -205,7 +216,7 @@ export function SftpPanel({ session, globalTransferConcurrency, onClose, onToast
       setConnectionError(null);
       setEntries([]);
       setSelectedPaths(new Set());
-      setAnchorPath(null);
+      setHistory({ paths: [], index: -1 });
       try {
         const id = await connectSftpWithHostKeyApprovals(
           () => api.connectSftp(session.id),
@@ -751,34 +762,36 @@ export function SftpPanel({ session, globalTransferConcurrency, onClose, onToast
     onToast?.(`已请求取消 ${active.length + pendingCount} 个传输任务。`);
   };
 
-  const selectEntry = (entry: RemoteEntry, event: MouseEvent<HTMLButtonElement>) => {
-    const next = selectBrowserPaths(visibleEntries.map((candidate) => candidate.path), selectedPaths, anchorPath, entry.path, event);
-    setSelectedPaths(next.paths);
-    setAnchorPath(next.anchor);
+  const moveInHistory = (direction: -1 | 1) => {
+    const index = history.index + direction;
+    const destination = history.paths[index];
+    if (!connectionId || loading || !destination) return;
+    setFollowTerminal(false);
+    void load(connectionId, destination, index);
   };
 
-  const rename = async () => {
-    if (!connectionId || selectedEntries.length !== 1 || !selected) return;
+  const rename = async (entry = selected) => {
+    if (!connectionId || !entry) return;
     const name = await promptDialog({
       title: "重命名",
-      initialValue: selected.name,
+      initialValue: entry.name,
       confirmLabel: "重命名",
       validate: (value) => {
         const trimmed = value.trim();
-        if (!trimmed || trimmed === selected.name) return null;
+        if (!trimmed || trimmed === entry.name) return null;
         return isValidRemoteName(trimmed)
           ? null
           : "名称不能包含路径分隔符，也不能是 . 或 ..";
       },
     });
     const trimmed = name?.trim();
-    if (!trimmed || trimmed === selected.name) return;
+    if (!trimmed || trimmed === entry.name) return;
     if (!isValidRemoteName(trimmed)) {
       setError("名称不能包含路径分隔符，也不能是 . 或 ..");
       return;
     }
     const target = path === "/" ? `/${trimmed}` : `${path}/${trimmed}`;
-    await api.sftpRename(connectionId, selected.path, target)
+    await api.sftpRename(connectionId, entry.path, target)
       .then(() => load(connectionId, path))
       .catch((caught) => setError(`重命名失败：${String(caught)}`));
   };
@@ -859,7 +872,7 @@ export function SftpPanel({ session, globalTransferConcurrency, onClose, onToast
             <button onClick={() => void editRemote()} disabled={selectedEntries.length !== 1 || selected?.fileType === "directory"}><Pencil size={13} />编辑远程文件</button>
             <button onClick={() => setSyncVisible(true)} disabled={!connectionId}><Repeat2 size={13} />目录同步…</button>
             <button onClick={createDirectory} disabled={!connectionId}><FolderPlus size={13} />新建目录</button>
-            <button onClick={rename} disabled={selectedEntries.length !== 1}><TextCursorInput size={13} />重命名</button>
+            <button onClick={() => void rename()} disabled={selectedEntries.length !== 1} title="重命名 (F2)"><TextCursorInput size={13} />重命名</button>
             <button className="danger" onClick={remove} disabled={selectedEntries.length === 0}><Trash2 size={13} />删除选中项</button>
           </div>
         </details>
@@ -867,10 +880,12 @@ export function SftpPanel({ session, globalTransferConcurrency, onClose, onToast
       </div>
       <div className="sftp-location">
         <div className="sftp-path-row">
+          <button type="button" disabled={!connectionId || loading || history.index <= 0} onClick={() => moveInHistory(-1)} title="后退 (Alt+←)" aria-label="后退到上一目录"><ArrowLeft size={14} /></button>
+          <button type="button" disabled={!connectionId || loading || history.index >= history.paths.length - 1} onClick={() => moveInHistory(1)} title="前进 (Alt+→)" aria-label="前进到下一目录"><ArrowRight size={14} /></button>
           <button type="button" disabled={!connectionId || loading || path === "/"} onClick={() => connectionId && void load(connectionId, parentPath())} title="上级目录" aria-label="上级目录"><ArrowUp size={14} /></button>
           <button type="button" disabled={!connectionId || loading} onClick={() => connectionId && void load(connectionId, session.initialDirectory ?? ".")} title="初始目录" aria-label="初始目录"><Home size={14} /></button>
           <form className="remote-path" onSubmit={(event) => { event.preventDefault(); if (connectionId && !loading && pathInput.trim()) void load(connectionId, pathInput.trim()); }}>
-            <input value={pathInput} onChange={(event) => setPathInput(event.target.value)} aria-label="远程路径" placeholder="输入路径并按 Enter" spellCheck={false} />
+            <input ref={addressInput} value={pathInput} onChange={(event) => setPathInput(event.target.value)} aria-label="远程路径" title="输入远程路径 (Ctrl / ⌘ + L)" placeholder="输入路径并按 Enter" spellCheck={false} />
           </form>
         </div>
         <nav className="sftp-breadcrumbs" aria-label="远程目录导航">{breadcrumbs.map((crumb, index) => <span key={crumb.path}>
@@ -894,42 +909,33 @@ export function SftpPanel({ session, globalTransferConcurrency, onClose, onToast
         {dualPane && <LocalDirectoryPane path={workspace.localDirectory} disabled={!connectionId || planning || loading} onNavigate={(directory) => commitWorkspace((current) => ({ ...current, localDirectory: directory }))} onUpload={(paths) => void uploadFiles(paths)} />}
         <section className="sftp-browser-pane">
           <div className="sftp-filter-row">
-            <div className="sftp-search"><Search size={13} /><input aria-label="搜索当前目录" placeholder="搜索当前目录…" value={filterQuery} onChange={(event) => { setFilterQuery(event.target.value); setSelectedPaths(new Set()); setAnchorPath(null); }} />
-              {filterQuery && <button type="button" aria-label="清空文件搜索" onClick={() => { setFilterQuery(""); setSelectedPaths(new Set()); setAnchorPath(null); }}><X size={12} /></button>}
+            <div className="sftp-search"><Search size={13} /><input ref={searchInput} aria-label="搜索当前目录" title="搜索当前目录 (Ctrl / ⌘ + F)" placeholder="搜索当前目录…" value={filterQuery} onChange={(event) => { setFilterQuery(event.target.value); setSelectedPaths(new Set()); }}
+              onKeyDown={(event) => handleFileFilterKey(event, () => { setFilterQuery(""); setSelectedPaths(new Set()); }, remoteListRef.current)} />
+              {filterQuery && <button type="button" aria-label="清空文件搜索" onClick={() => { setFilterQuery(""); setSelectedPaths(new Set()); searchInput.current?.focus(); }}><X size={12} /></button>}
             </div>
-            <label className="sftp-hidden-toggle"><input type="checkbox" checked={showHidden} onChange={(event) => { setShowHidden(event.target.checked); setSelectedPaths(new Set()); setAnchorPath(null); }} />显示隐藏项</label>
+            <label className="sftp-hidden-toggle"><input type="checkbox" checked={showHidden} onChange={(event) => { setShowHidden(event.target.checked); setSelectedPaths(new Set()); }} />显示隐藏项</label>
           </div>
           <div className="sftp-column-head"><span />{([{ field: "name", label: "名称" }, { field: "modified", label: "修改时间" }, { field: "size", label: "大小" }] as { field: SftpSortField; label: string }[]).map((column) => <button type="button" key={column.field} data-sort={column.field} onClick={() => setSort((previous) => ({ field: column.field, descending: previous.field === column.field ? !previous.descending : column.field !== "name" }))}>{column.label}{sort.field === column.field && <span>{sort.descending ? "↓" : "↑"}</span>}</button>)}</div>
           <div className={`remote-list ${draggingFiles ? "dragging-files" : ""}`} ref={remoteListRef} aria-busy={loading}>
             {draggingFiles && <div className="sftp-drop-overlay"><ArrowUpFromLine size={24} /><strong>松开即可上传到此目录</strong><span>{path}</span></div>}
             {loading && <div className="panel-message">读取远程目录…</div>}
             {connectionError && <div className="panel-error sftp-recovery" role="alert"><p>{connectionError}</p><p>文件连接独立于终端，可在此重试。</p><button type="button" className="secondary-button" disabled={loading} onClick={() => setConnectionAttempt((value) => value + 1)}>重新连接文件服务</button></div>}
-            {error && <div className="panel-error sftp-recovery" role="alert"><p>{error}</p>{connectionId && <div><button type="button" className="secondary-button" disabled={loading} onClick={() => void load(connectionId, requestedPathRef.current)}>重新读取目录</button><button type="button" className="ai-text-button" disabled={loading} onClick={() => setConnectionAttempt((value) => value + 1)}>重新连接</button></div>}</div>}
+            {error && <div className="panel-error sftp-recovery" role="alert"><p>{error}</p>{connectionId && <div><button type="button" className="secondary-button" disabled={loading} onClick={() => void load(connectionId, requestedLocation.current.path, requestedLocation.current.historyIndex)}>重新读取目录</button><button type="button" className="ai-text-button" disabled={loading} onClick={() => setConnectionAttempt((value) => value + 1)}>重新连接</button></div>}</div>}
             {!loading && !error && !connectionError && entries.length === 0 && <div className="panel-message">当前目录为空。</div>}
             {!loading && entries.length > 0 && visibleEntries.length === 0 && <div className="panel-message">没有匹配的文件。<button type="button" className="sftp-inline-link" onClick={() => { setFilterQuery(""); setShowHidden(true); }}>显示全部文件</button></div>}
-            {!loading && visibleEntries.map((entry) => (
-              <button
-                key={entry.path}
-                className={`remote-entry ${selectedPaths.has(entry.path) ? "selected" : ""}`}
-                aria-pressed={selectedPaths.has(entry.path)}
-                title={entry.name}
-                onClick={(event) => selectEntry(entry, event)}
-                onDoubleClick={() => entry.fileType === "directory" && connectionId ? void load(connectionId, entry.path) : void editRemote(entry)}
-                onContextMenu={(event) => {
-                  event.preventDefault();
-                  if (!selectedPaths.has(entry.path)) selectEntry(entry, event);
-                  setListContextMenu({ x: event.clientX, y: event.clientY, entry });
-                }}
-              >
+            <FileEntryList label="远程文件列表" entries={loading ? [] : visibleEntries} rowClass="remote-entry" selected={selectedPaths} onSelect={setSelectedPaths}
+              onActivate={(entry) => entry.fileType === "directory" && connectionId ? void load(connectionId, entry.path) : void editRemote(entry)}
+              onHistory={moveInHistory} onSearch={() => { searchInput.current?.focus(); searchInput.current?.select(); }}
+              onAddress={() => { addressInput.current?.focus(); addressInput.current?.select(); }} onRename={(entry) => void rename(entry)}
+              onMenu={(entry, x, y) => setListContextMenu({ x, y, entry })}>{(entry) => <>
                 {entry.fileType === "directory" ? <Folder size={15} /> : <File size={15} />}
                 <span className="remote-entry-name">{entry.name}</span>
                 <span className="remote-entry-time">{formatRemoteTimestamp(entry.modifiedAtUnix)}</span>
                 <span className="remote-entry-size">{entry.fileType === "directory" ? "—" : formatBytes(entry.size)}</span>
-              </button>
-            ))}
+              </>}</FileEntryList>
           </div>
           <button type="button" className="sftp-drop-hint" disabled={!connectionId || loading} onClick={() => void upload()}><ArrowUpFromLine size={13} /><span>拖入文件上传，或点击选择文件</span></button>
-          <div className="sftp-directory-summary"><span>{selectedEntries.length > 0 ? `已选 ${selectedEntries.length} 项 · ${selectedSizeLabel}` : `${visibleEntries.length} 项${visibleEntries.length !== entries.length ? ` / 共 ${entries.length} 项` : ""}`}</span><span>Ctrl / ⌘ 多选 · Shift 连选</span></div>
+          <div className="sftp-directory-summary"><span>{selectedEntries.length > 0 ? `已选 ${selectedEntries.length} 项 · ${selectedSizeLabel}` : `${visibleEntries.length} 项${visibleEntries.length !== entries.length ? ` / 共 ${entries.length} 项` : ""}`}</span><span title="↑ ↓ 浏览 · Shift 连选 · Ctrl / ⌘ + A 全选 · Ctrl / ⌘ + F 筛选">↑ ↓ 浏览 · Enter 打开</span></div>
         </section>
       </div>
       {listContextMenu && (
@@ -944,7 +950,7 @@ export function SftpPanel({ session, globalTransferConcurrency, onClose, onToast
                   { label: "编辑", onClick: () => void editRemote(listContextMenu.entry) },
                 ]
               : []),
-            { label: "重命名", onClick: () => void rename() },
+            { label: "重命名", onClick: () => void rename(listContextMenu.entry) },
             {
               label: "复制路径",
               onClick: () => {

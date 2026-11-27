@@ -116,7 +116,12 @@ fn main() {
 
     // The library is part of XSH, including cargo test executables. Tauri also
     // bundles this same library into the installed application's resources.
-    let profile_dir = out.ancestors().nth(3).expect("cargo profile directory");
+    // Cargo uses both build/<crate>-<hash>/out and build/<crate>/<hash>/out.
+    let profile_dir = out
+        .ancestors()
+        .find(|path| path.file_name().is_some_and(|name| name == "build"))
+        .and_then(Path::parent)
+        .expect("cargo profile directory above build artifacts");
     let (library, installed) = if target.contains("windows") {
         ("xsh-rdp-native.dll", prefix.join("bin/xsh-rdp-native.dll"))
     } else if target.contains("apple") {

@@ -25,9 +25,9 @@ test("all themes provide complete semantic tokens and ANSI colors", () => {
   }
 });
 
-test("new themes give normal, secondary and accent text AA contrast across their surfaces", () => {
+test("all themes give normal, secondary and accent text AA contrast across their surfaces", () => {
   const accents: ThemeAccent[] = ["cyan", "blue", "green", "orange", "purple"];
-  for (const theme of THEMES.filter((entry) => entry.extended)) {
+  for (const theme of THEMES) {
     for (const accent of accents) {
       const tokens = getThemeTokens(theme.value, accent);
       for (const surface of ["--bg", "--panel", "--panel-raised", "--chrome", "--chrome-raised", "--panel-hover"]) {

@@ -73,6 +73,13 @@ export interface SshKeyDefaults {
   defaultKeyPath: string | null;
 }
 
+export interface HostResources {
+  load: [number, number, number];
+  memoryTotalKib: number;
+  memoryAvailableKib: number | null;
+  rootDiskPercent: number | null;
+}
+
 export interface SavedSession {
   id: Uuid;
   kind: SessionKind;

@@ -8,6 +8,20 @@ export interface SftpSort {
 
 const filenameOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
+export interface DirectoryHistory {
+  paths: string[];
+  index: number;
+}
+
+export function visitDirectory(history: DirectoryHistory, path: string, historyIndex?: number): DirectoryHistory {
+  if (historyIndex !== undefined && history.paths[historyIndex] === path) {
+    return { paths: history.paths, index: historyIndex };
+  }
+  if (history.paths[history.index] === path) return history;
+  const paths = [...history.paths.slice(0, history.index + 1), path].slice(-50);
+  return { paths, index: paths.length - 1 };
+}
+
 export function selectBrowserPaths(
   visiblePaths: readonly string[],
   selected: ReadonlySet<string>,

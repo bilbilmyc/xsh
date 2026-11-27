@@ -1,4 +1,6 @@
 pub mod config;
+mod host_resources;
+pub use host_resources::HostResources;
 pub mod known_hosts;
 mod output_flow;
 
@@ -431,6 +433,9 @@ enum SessionCommand {
     ListForwards {
         reply: oneshot::Sender<anyhow::Result<Vec<ForwardInfo>>>,
     },
+    HostResources {
+        reply: oneshot::Sender<anyhow::Result<HostResources>>,
+    },
     Disconnect,
 }
 
@@ -573,6 +578,20 @@ impl SshSessionManager {
             },
         )
         .await
+    }
+
+    pub async fn host_resources(
+        &self,
+        connection_id: ConnectionId,
+    ) -> anyhow::Result<HostResources> {
+        timeout(
+            Duration::from_secs(10),
+            self.request(connection_id, |reply| SessionCommand::HostResources {
+                reply,
+            }),
+        )
+        .await
+        .context("读取主机资源超时")?
     }
 
     pub async fn start_local_forward(
@@ -1208,6 +1227,7 @@ async fn run_terminal_connection(
     let session = Arc::new(session);
     let (accepted_tx, mut accepted_rx) = mpsc::channel::<ForwardAccepted>(128);
     let mut local_forwards: HashMap<Uuid, ForwardRuntime> = HashMap::new();
+    let mut sample_tasks = tokio::task::JoinSet::new();
 
     loop {
         tokio::select! {
@@ -1273,6 +1293,18 @@ async fn run_terminal_connection(
                     }
                     Some(SessionCommand::Input(_)) => {}
                     Some(SessionCommand::AuthResponse { .. }) => {}
+                    Some(SessionCommand::HostResources { reply }) => {
+                        if reply.is_closed() { continue; }
+                        let _ = sample_tasks.try_join_next();
+                        if sample_tasks.is_empty() {
+                            let session = Arc::clone(&session);
+                            sample_tasks.spawn(async move {
+                                let _ = reply.send(host_resources::sample(&session).await);
+                            });
+                        } else {
+                            let _ = reply.send(Err(anyhow!("主机资源采样仍在进行")));
+                        }
+                    }
                     Some(SessionCommand::StartForwardProfile { profile, reply }) => {
                         let forward_id = profile.id;
                         let existing = if let Some(runtime) = local_forwards.get(&forward_id) {

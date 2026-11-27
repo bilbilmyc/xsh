@@ -4,7 +4,8 @@ import { Bot, Check, Copy, Download, Fingerprint, Gauge, Keyboard, Monitor, Rota
 import { api } from "../api";
 import { confirmDialog, isDialogOpen } from "./DialogHost";
 import { defaultPreferences, type AccentColor, type AppPreferences } from "../preferences";
-import { getThemeTokens, resolveTerminalTheme, terminal256ColorPalette, TERMINAL_THEMES, THEMES } from "../themes";
+import { getTheme, getThemeTokens, resolveTerminalTheme, terminal256ColorPalette, TERMINAL_THEMES, THEMES } from "../themes";
+import { useResolvedTheme } from "../use-resolved-theme";
 import { TERMINAL_FONT_WEIGHTS } from "../terminal-fonts";
 import { TerminalFontPicker } from "./TerminalFontPicker";
 import { AiServiceSettings } from "./AiServiceSettings";
@@ -27,7 +28,13 @@ export function SettingsModal({ preferences, onSave, onClose, onToast, initialSe
   const [draft, setDraft] = useState(preferences);
   const [aiDirty, setAiDirty] = useState(false);
   const discardPendingRef = useRef(false);
-  const terminalPreview = resolveTerminalTheme("xsh-dark", draft.theme, draft.terminalTheme);
+  const systemTheme = useResolvedTheme("system");
+  const previewTheme = draft.theme === "system" ? systemTheme : draft.theme;
+  const terminalPreview = resolveTerminalTheme("xsh-dark", previewTheme, draft.terminalTheme);
+  const themeChoices = [
+    { ...getTheme(systemTheme), value: "system" as const, label: "跟随系统", description: "按系统外观自动切换浅色和深海主题。" },
+    ...THEMES,
+  ];
   const terminalColors = terminal256ColorPalette(terminalPreview);
   const [knownHosts, setKnownHosts] = useState<KnownHost[]>([]);
   const [loadingHosts, setLoadingHosts] = useState(false);
@@ -228,10 +235,10 @@ export function SettingsModal({ preferences, onSave, onClose, onToast, initialSe
               <>
                 <SettingsHeading title="界面主题" description="切换工作区主题；终端可跟随界面，也可在「终端」中单独设置配色。" />
                 <div className="theme-choice-grid" role="group" aria-label="界面主题">
-                  {THEMES.map((theme) => (
+                  {themeChoices.map((theme) => (
                     <label key={theme.value} className={`theme-choice ${draft.theme === theme.value ? "selected" : ""}`}>
                       <input className="theme-choice-input" type="radio" name="xsh-app-theme" value={theme.value} checked={draft.theme === theme.value} onChange={() => patch({ theme: theme.value })} />
-                      <span className="theme-choice-preview" style={getThemeTokens(theme.value, draft.accent) as CSSProperties} aria-hidden="true">
+                      <span className="theme-choice-preview" style={getThemeTokens(theme.value === "system" ? systemTheme : theme.value, draft.accent) as CSSProperties} aria-hidden="true">
                         <span className="theme-choice-chrome"><i /><i /><i /></span>
                         <span className="theme-choice-sidebar"><i /><i /><i /></span>
                         <span className="theme-choice-terminal"><span><b>$</b> ssh server</span><span className="theme-choice-success">connected</span></span>
@@ -275,7 +282,7 @@ export function SettingsModal({ preferences, onSave, onClose, onToast, initialSe
                 <label className="check-row terminal-profile-toggle"><input type="checkbox" checked={draft.useSessionTerminalFont} onChange={(event) => patch({ useSessionTerminalFont: event.target.checked })} />优先使用会话中单独保存的字体和字号</label>
                 <SettingsHeading title="终端配色" description="背景与界面主题独立设置，所有配色均支持 xterm 256 色；会话单独指定的配色优先。" />
                 <div className="terminal-theme-grid" role="group" aria-label="终端配色">
-                  {[{ value: "xsh-dark" as const, label: "跟随界面", palette: resolveTerminalTheme("xsh-dark", draft.theme) }, ...TERMINAL_THEMES].map((theme) => (
+                  {[{ value: "xsh-dark" as const, label: "跟随界面", palette: resolveTerminalTheme("xsh-dark", previewTheme) }, ...TERMINAL_THEMES].map((theme) => (
                     <label key={theme.value} className={`terminal-theme-choice ${draft.terminalTheme === theme.value ? "selected" : ""}`}>
                       <input className="theme-choice-input" type="radio" name="xsh-terminal-theme" value={theme.value} checked={draft.terminalTheme === theme.value} onChange={() => patch({ terminalTheme: theme.value })} />
                       <span className="terminal-theme-sample" style={{ background: theme.palette.background, color: theme.palette.foreground, fontFamily: draft.terminalFontFamily, fontWeight: draft.terminalFontWeight }} aria-hidden="true"><span style={{ color: theme.palette.green }}>$</span> Aa <span style={{ color: theme.palette.blue }}>256</span></span>
@@ -577,6 +584,7 @@ const SHORTCUTS = [
   { action: "恢复单终端", description: "关闭分屏但保留所有连接", keys: ["macOS ⌘⌥S", "Windows Ctrl+Alt+S"] },
   { action: "切换分屏焦点", description: "在两个可见终端之间切换", keys: ["macOS ⌘⌥←/→", "Windows Ctrl+Alt+←/→"] },
   { action: "显示或隐藏 SFTP", description: "切换当前会话的文件面板", keys: ["macOS ⌘⌥F", "Windows Ctrl+Alt+F"] },
+  { action: "工作区操作面板", description: "搜索操作、切换标签或打开已保存会话", keys: ["macOS ⌘⇧K", "Windows Ctrl+Shift+K"] },
   { action: "打开命令中心", description: "搜索并发送已保存命令", keys: ["macOS ⌘⇧P", "Windows Ctrl+Shift+P"] },
 ] as const;
 

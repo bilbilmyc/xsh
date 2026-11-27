@@ -3,28 +3,23 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow, type Window as TauriWindow } from "@tauri-apps/api/window";
 import {
   Activity,
+  ArrowDownUp,
+  Ellipsis,
+  FolderOpen,
+  LayoutGrid,
+  PanelLeftOpen,
+  Settings2,
   Bot,
-  BookOpen,
   BellRing,
-  ClipboardPaste,
   Columns2,
   Command,
   Copy,
-  Eraser,
-  FileText,
-  Globe2,
-  History,
   Lock,
   Rows2,
   Minus,
   Square,
-  Monitor,
-  Pin,
   Plus,
-  Radio,
-  ScreenShare,
   Search,
-  SendHorizontal,
   X,
 } from "lucide-react";
 import { api } from "./api";
@@ -34,7 +29,6 @@ import { executeAiTerminalCommand, executionAiContext, mergeTerminalExecutions, 
 import { directoryCommand } from "./directory-workspace";
 import type { TransferFilter } from "./transfer-queue";
 import { writeClipboardText } from "./clipboard";
-import { CommandCenterModal } from "./components/CommandCenterModal";
 import type { BatchCommandRun, BatchCommandTarget } from "./components/BatchCommandModal";
 import { ContextMenu } from "./components/ContextMenu";
 import { MenuBar, type MenuBarMenu } from "./components/MenuBar";
@@ -42,31 +36,28 @@ import { AppToolbar, type ToolbarGroup } from "./components/AppToolbar";
 import { QuickConnect } from "./components/QuickConnect";
 import { WelcomePanel } from "./components/WelcomePanel";
 import { WorkspaceStatusBar } from "./components/WorkspaceStatusBar";
-import { RightToolPanel } from "./components/RightToolPanel";
+import { RightToolPanel, type SideTool } from "./components/RightToolPanel";
 import { ModalFocusManager } from "./components/ModalFocusManager";
 import type { AiContextRequest } from "./components/AiAssistantPanel";
 import type { BeginnerGuideTopic } from "./components/BeginnerGuide";
 import type { SettingsSection } from "./components/SettingsModal";
 import { THEMES } from "./themes";
+import { useResolvedTheme } from "./use-resolved-theme";
 import type { QuickConnectAddress } from "./quick-connect";
 import { recordRecentSession } from "./recent-sessions";
 import { normalizeAiTerminalCommand, type AiMode } from "./ai-context";
 import { AI_SETTINGS_CHANGED_EVENT } from "./ai-ui";
-import xshIcon from "./assets/xsh-icon.svg";
 import { colorDialog, confirmDialog, isDialogOpen, promptDialog, DialogHost } from "./components/DialogHost";
 import { GroupEditorModal } from "./components/GroupEditorModal";
 import { QuickCommandBar } from "./components/QuickCommandBar";
-import { PortForwardModal } from "./components/PortForwardModal";
-import { RemoteDesktopModal } from "./components/RemoteDesktopModal";
 import type { SessionBatchUpdates } from "./components/SessionBatchEditorModal";
-import { SessionEditor } from "./components/SessionEditor";
 import { PasswordPromptModal } from "./components/PasswordPromptModal";
 import { SessionSidebar, type SessionActivitySummary } from "./components/SessionSidebar";
 import type { TerminalCommandRequest } from "./components/TerminalPane";
 import { loadCommandLibrary, saveCommandLibrary, type CommandSnippet } from "./command-library";
 import { loadCommandHistory, recordCommandHistory, saveCommandHistory, type CommandHistoryEntry } from "./command-history";
 import { loadQuickCommandBar, saveQuickCommandBar, type QuickCommandItem } from "./quick-command-bar";
-import { loadPreferences, savePreferences, toSftpTransferPolicy, type AppPreferences } from "./preferences";
+import { applyPreferences, loadPreferences, savePreferences, toSftpTransferPolicy, type AppPreferences } from "./preferences";
 import { isMacOS } from "./platform";
 import {
   type NamedWorkspace,
@@ -75,7 +66,10 @@ import {
 } from "./workspace-state";
 import { defaultTerminalProfile, type ForwardProfile, type RemoteDesktopProfile, type SavedSession, type SessionDraft, type SessionGroup, type SessionGroupDraft, type SshConfigEntry, type SshDiagnosticReport } from "./types";
 import "./App.css";
+import "./workbench.css";
 
+const WorkspacePalette = lazy(() => import("./components/WorkspacePalette").then(m => ({ default: m.WorkspacePalette })));
+const HostResourcePanel = lazy(() => import("./components/HostResourcePanel").then(m => ({ default: m.HostResourcePanel })));
 const TerminalPane = lazy(() =>
   import("./components/TerminalPane").then((module) => ({ default: module.TerminalPane })),
 );
@@ -89,6 +83,18 @@ const AiAssistantPanel = lazy(() =>
   import("./components/AiAssistantPanel").then((module) => ({ default: module.AiAssistantPanel })),
 );
 // Infrequently used modals stay out of the initial bundle.
+const SessionEditor = lazy(() =>
+  import("./components/SessionEditor").then((module) => ({ default: module.SessionEditor })),
+);
+const RemoteDesktopModal = lazy(() =>
+  import("./components/RemoteDesktopModal").then((module) => ({ default: module.RemoteDesktopModal })),
+);
+const CommandCenterModal = lazy(() =>
+  import("./components/CommandCenterModal").then((module) => ({ default: module.CommandCenterModal })),
+);
+const PortForwardModal = lazy(() =>
+  import("./components/PortForwardModal").then((module) => ({ default: module.PortForwardModal })),
+);
 const BatchCommandModal = lazy(() =>
   import("./components/BatchCommandModal").then((module) => ({ default: module.BatchCommandModal })),
 );
@@ -406,38 +412,6 @@ function runTerminalAction(kind: TerminalShellCommand, mode?: AiMode) {
   window.dispatchEvent(new CustomEvent("xsh:terminal-action", { detail: { kind, mode } }));
 }
 
-function AppLogo({ size = 16 }: { size?: number }) {
-  return <img src={xshIcon} width={size} height={size} alt="" aria-hidden="true" />;
-}
-
-/** SFTP transfer: upload/download arrows over a two-line channel — the accent
- * color carries the motion, the neutral channel grounds it. */
-function TransferArrowsIcon({ size = 16 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <path d="M7 3.5V14" stroke="var(--accent-strong)" strokeWidth="2" strokeLinecap="round" />
-      <path d="M3.8 10.8 7 14l3.2-3.2" stroke="var(--accent-strong)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-      <path d="M17 14V3.5" stroke="var(--accent-strong)" strokeWidth="2" strokeLinecap="round" />
-      <path d="M13.8 6.7 17 3.5l3.2 3.2" stroke="var(--accent-strong)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-      <path d="M3 19h18" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-      <path d="M6 21.5h12" stroke="currentColor" strokeWidth="2" strokeLinecap="round" opacity="0.5" />
-    </svg>
-  );
-}
-
-/** Transfer task manager: a queue of items with one actively progressing —
- * neutral rows, accent progress fill. */
-function TaskQueueIcon({ size = 16 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <path d="M4 5h10" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-      <path d="M4 9.5h7" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-      <rect x="4" y="13.5" width="16" height="5.5" rx="2.75" stroke="currentColor" strokeWidth="2" />
-      <path d="M6.5 16.25h8" stroke="var(--accent-strong)" strokeWidth="3" strokeLinecap="round" />
-    </svg>
-  );
-}
-
 function App() {
   const [groups, setGroups] = useState<SessionGroup[]>([]);
   const [sessions, setSessions] = useState<SavedSession[]>([]);
@@ -458,7 +432,13 @@ function App() {
   };
   const [groupEditor, setGroupEditor] = useState<GroupEditorState | null>(null);
   const [preferences, setPreferences] = useState<AppPreferences>(() => loadPreferences());
-  const [sideTool, setSideTool] = useState<"files" | "ai" | null>(null);
+  const effectiveTheme = useResolvedTheme(preferences.theme);
+  const terminalPreferences = useMemo(() => preferences.theme === effectiveTheme
+    ? preferences : { ...preferences, theme: effectiveTheme }, [preferences, effectiveTheme]);
+  useEffect(() => {
+    if (preferences.theme === "system") applyPreferences(preferences, effectiveTheme);
+  }, [preferences, effectiveTheme]);
+  const [sideTool, setSideTool] = useState<SideTool | null>(null);
   const [fileWorkspaceExpanded, setFileWorkspaceExpanded] = useState(false);
   const [remoteLocationRequest, setRemoteLocationRequest] = useState<{ id: string; sessionId: string; path: string } | null>(null);
   const sftpVisible = sideTool === "files";
@@ -514,6 +494,7 @@ function App() {
   const [sshConfigVisible, setSshConfigVisible] = useState(false);
   const [sshConfigEntries, setSshConfigEntries] = useState<SshConfigEntry[]>([]);
   const [sshConfigLoading, setSshConfigLoading] = useState(false);
+  const [paletteVisible, setPaletteVisible] = useState(false);
   const [commandCenterVisible, setCommandCenterVisible] = useState(false);
   const [batchCommandVisible, setBatchCommandVisible] = useState(false);
   const [batchCommandRun, setBatchCommandRun] = useState<BatchCommandRun | null>(null);
@@ -573,6 +554,10 @@ function App() {
     };
   }, []);
   const terminalStageRef = useRef<HTMLDivElement>(null);
+  const activeTabButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    activeTabButton.current?.scrollIntoView({ inline: "nearest", block: "nearest" });
+  }, [activeTabId]);
   const splitDividerRef = useRef<HTMLDivElement>(null);
   const tabsRef = useRef<TerminalTab[]>([]);
   const pendingSessionOpenRef = useRef(new Map<string, TerminalTab>());
@@ -651,7 +636,7 @@ function App() {
   }, [activeTab, connectionIds]);
 
   useEffect(() => {
-    if (sideTool === "files" && (!activeTab || activeTab.session.kind === "remoteDesktop")) setSideTool(null);
+    if ((sideTool === "files" || sideTool === "resources") && (!activeTab || activeTab.session.kind === "remoteDesktop")) setSideTool(null);
   }, [activeTab?.id, activeTab?.session.kind, sideTool]);
 
   const activityBySessionId = useMemo<Record<string, SessionActivitySummary>>(() => {
@@ -697,16 +682,25 @@ function App() {
     setSecondaryTabId(tabs.find((tab) => tab.id !== activeTabId)?.id ?? null);
   }, [activeTabId, paneLayout, secondaryTabId, tabs]);
 
+  const persistPaneLayout = (next: PaneLayout) => {
+    setPaneLayout(next);
+    window.localStorage.setItem(PANE_LAYOUT_STORAGE_KEY, next);
+  };
+  const splitCreatesConnection = tabs.length === 1 && activeTab?.session.kind === "ssh" && activeTab.state === "connected";
+  const canSplit = tabs.length >= 2 || splitCreatesConnection;
+  const splitLabel = (label: string) => splitCreatesConnection ? `${label}（新建同主机连接）` : label;
   const updatePaneLayout = (next: PaneLayout) => {
-    if (next !== "single" && tabs.length < 2) {
-      setToast("至少打开两个会话才能分屏。");
+    if (next !== "single" && !canSplit) {
+      setToast("请连接 SSH 主机，或打开两个标签后分屏。");
       return;
     }
-    setPaneLayout(next);
-    if (next !== "single" && !secondaryTabId) {
+    if (next !== "single" && splitCreatesConnection && activeTab) {
+      duplicateTab(activeTab.id);
+      setSecondaryTabId(activeTab.id);
+    } else if (next !== "single" && !secondaryTabId) {
       setSecondaryTabId(tabs.find((tab) => tab.id !== activeTabId)?.id ?? null);
     }
-    window.localStorage.setItem(PANE_LAYOUT_STORAGE_KEY, next);
+    persistPaneLayout(next);
   };
 
   const updateSplitRatio = (next: number) => {
@@ -1192,7 +1186,7 @@ function App() {
     const duplicated: TerminalTab = {
       id: crypto.randomUUID(),
       session: source.session,
-      state: "connecting",
+      state: initialConnectionState(tabs),
       connectionVersion: 0,
       locked: false,
       color: source.color,
@@ -1339,7 +1333,7 @@ function App() {
     setTabs(restoredTabs);
     setActiveTabId(restoredActiveId);
     setSecondaryTabId(restoredSecondaryId && restoredSecondaryId !== restoredActiveId ? restoredSecondaryId : null);
-    updatePaneLayout(restoredLayout);
+    persistPaneLayout(restoredLayout);
     setConnectionIds({});
     setPendingTerminalCommands({});
     setBroadcastEnabled(false);
@@ -1721,7 +1715,7 @@ function App() {
   // window listener dispatches through a ref and attaches once instead of
   // being removed and re-added on every tab state change and modal toggle.
   const onKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing) return;
+      if (event.isComposing || paletteVisible) return;
       if (event.key === "F1" && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !isDialogOpen() && editorSession === undefined && !settingsVisible && !guideVisible) {
         event.preventDefault();
         openGuide();
@@ -1736,12 +1730,17 @@ function App() {
       if (!IS_MACOS && preferences.terminalShortcutMode === "remote-first" && terminalHasFocus) return;
       const key = event.key.toLowerCase();
       const chromeShift = IS_MACOS ? !event.shiftKey : event.shiftKey;
-      const hasOverlay = isDialogOpen() || editorSession !== undefined || settingsVisible || sshConfigVisible ||
+      const hasOverlay = remoteDesktopCreateVisible || isDialogOpen() || editorSession !== undefined || settingsVisible || sshConfigVisible ||
         commandCenterVisible || historyVisible || diagnosticSession !== null || groupEditor !== null ||
         workspaceManagerVisible || sessionFileDialog !== null || connectionManagerVisible || batchEditorSessions.length > 0 || portForwardVisible || remoteDesktopVisible ||
         batchCommandVisible || transferManagerVisible || onboardingVisible || guideVisible || tabContextMenu !== null;
       if (hasOverlay) return;
 
+      if (key === "k" && event.shiftKey && !event.altKey && !document.querySelector(".modal-backdrop")) {
+        event.preventDefault();
+        setPaletteVisible(true);
+        return;
+      }
       if (key === "i" && event.shiftKey && !event.altKey) {
         event.preventDefault();
         setSideTool("ai");
@@ -1930,13 +1929,13 @@ function App() {
       id: "file",
       label: "文件(F)",
       items: [
-        { label: "新建会话…", onClick: openSshSessionEditor },
-        { label: "新建远程桌面连接…", onClick: openRemoteDesktopEditor },
+        { label: "新建会话…", palette: "new ssh host 连接", onClick: openSshSessionEditor },
+        { label: "新建远程桌面连接…", palette: "rdp vnc remote desktop", onClick: openRemoteDesktopEditor },
         { label: "新建会话目录…", onClick: () => createGroup(null) },
         { label: "导入会话…", separatorBefore: true, onClick: importSessions },
         { label: "导出会话…", onClick: exportSessions },
         {
-          label: "SSH 配置…",
+          label: "SSH 配置…", palette: "openssh config import 导入",
           onClick: () => {
             setSshConfigVisible(true);
             void refreshSshConfig();
@@ -1964,15 +1963,16 @@ function App() {
       id: "view",
       label: "查看(V)",
       items: [
-        { label: "会话管理器", shortcut: "Ctrl+Shift+B", checked: sidebarVisible, onClick: toggleSidebar },
-        { label: "SFTP 文件面板", checked: sftpVisible, disabled: !activeTab || activeTab.session.kind === "remoteDesktop", onClick: () => setSftpVisible((value) => !value) },
-        { label: "AI 助手", checked: aiVisible, onClick: () => setSideTool((current) => current === "ai" ? null : "ai") },
+        { label: "会话管理器", palette: "sidebar 主机", shortcut: "Ctrl+Shift+B", checked: sidebarVisible, onClick: toggleSidebar },
+        { label: "SFTP 文件面板", palette: "sftp files 传输", checked: sftpVisible, disabled: !activeTab || activeTab.session.kind === "remoteDesktop", onClick: () => setSftpVisible((value) => !value) },
+        { label: "Linux 主机资源", palette: "linux monitor load memory disk 监控 内存 磁盘 负载", checked: sideTool === "resources", disabled: !activeTab || activeTab.session.kind === "remoteDesktop", onClick: () => setSideTool(current => current === "resources" ? null : "resources") },
+        { label: "AI 助手", palette: "assistant 聊天", checked: aiVisible, onClick: () => setSideTool((current) => current === "ai" ? null : "ai") },
         { label: "终端内命令建议", shortcut: IS_MACOS ? "⌘⇧Space" : "Ctrl+Shift+Space", disabled: !activeTab || activeTab.session.kind === "remoteDesktop", onClick: () => runTerminalAction("aiComplete") },
-        { label: "端口转发", checked: portForwardVisible, disabled: !activeTabConnected || activeTabConnected.session.kind === "remoteDesktop", onClick: () => setPortForwardVisible((value) => !value) },
+        { label: "端口转发", palette: "port forward tunnel 隧道", checked: portForwardVisible, disabled: !activeTabConnected || activeTabConnected.session.kind === "remoteDesktop", onClick: () => setPortForwardVisible((value) => !value) },
         { label: "远程桌面面板", checked: remoteDesktopVisible, disabled: !activeTabConnected, onClick: () => setRemoteDesktopVisible((value) => !value) },
-        { label: "单终端", separatorBefore: true, checked: paneLayout === "single", onClick: () => updatePaneLayout("single") },
-        { label: "左右分屏", checked: paneLayout === "vertical", onClick: () => updatePaneLayout("vertical") },
-        { label: "上下分屏", checked: paneLayout === "horizontal", onClick: () => updatePaneLayout("horizontal") },
+        { label: "单终端", palette: "single pane", separatorBefore: true, checked: paneLayout === "single", onClick: () => updatePaneLayout("single") },
+        { label: splitLabel("左右分屏"), palette: "split vertical", disabled: !canSplit, checked: paneLayout === "vertical", onClick: () => updatePaneLayout("vertical") },
+        { label: splitLabel("上下分屏"), palette: "split horizontal", disabled: !canSplit, checked: paneLayout === "horizontal", onClick: () => updatePaneLayout("horizontal") },
         { label: "命令广播", separatorBefore: true, checked: broadcastEnabled, onClick: () => setBroadcastEnabled((value) => !value) },
         { label: "重置终端字号", disabled: !activeTab, onClick: () => runTerminalAction("resetFont") },
       ],
@@ -1981,27 +1981,31 @@ function App() {
       id: "tools",
       label: "工具(T)",
       items: [
-        { label: "命令中心…", shortcut: "Ctrl+Shift+P", onClick: () => setCommandCenterVisible(true) },
+        { label: "工作区操作面板…", shortcut: IS_MACOS ? "⌘⇧K" : "Ctrl+Shift+K", onClick: () => setPaletteVisible(true) },
+        { label: "保存终端日志…", palette: "log export", disabled: !activeTab || activeTab.session.kind !== "ssh", onClick: () => runTerminalAction("saveLog") },
+        { label: "管理快捷命令…", palette: "quick commands", onClick: () => setQuickCommandsManageRequested(n => n + 1) },
+        { label: "命令中心…", palette: "snippets commands 片段", shortcut: "Ctrl+Shift+P", onClick: () => setCommandCenterVisible(true) },
         { label: "批量命令…", onClick: () => setBatchCommandVisible(true) },
-        { label: "命令历史…", onClick: () => setHistoryVisible(true) },
+        { label: "命令历史…", palette: "command history", onClick: () => setHistoryVisible(true) },
         { label: "AI 解释选区", disabled: !activeTab || activeTab.session.kind === "remoteDesktop", onClick: () => runTerminalAction("aiExplain"), separatorBefore: true },
         { label: "AI 分析选中的报错", disabled: !activeTab || activeTab.session.kind === "remoteDesktop", onClick: () => runTerminalAction("aiDiagnose") },
         { label: "发送键盘输入到所有会话", separatorBefore: true, checked: broadcastEnabled, disabled: tabs.length === 0, onClick: () => setBroadcastEnabled((value) => !value) },
         { label: "SFTP 文件传输", checked: sftpVisible, disabled: !activeTab || activeTab.session.kind === "remoteDesktop", onClick: () => setSftpVisible((value) => !value) },
         { label: "会话自动化…", separatorBefore: true, disabled: !activeTab, onClick: () => activeTab && setEditorSession(activeTab.session) },
-        { label: "连接管理器…", onClick: () => setConnectionManagerVisible(true) },
-        { label: "传输管理器…", onClick: () => openTransferManager() },
+        { label: "连接管理器…", palette: "connections", onClick: () => setConnectionManagerVisible(true) },
+        { label: "传输管理器…", palette: "transfer queue 上传 下载", onClick: () => openTransferManager() },
         { label: "连接诊断…", disabled: !activeTab, onClick: () => activeTab && void runDiagnostic(activeTab.session) },
-        { label: "工作区管理…", separatorBefore: true, onClick: () => setWorkspaceManagerVisible(true) },
+        { label: "工作区管理…", palette: "workspace", separatorBefore: true, onClick: () => setWorkspaceManagerVisible(true) },
       ],
     },
     {
       id: "options",
       label: "选项(O)",
       items: [
-        { label: "设置…", onClick: () => openSettings() },
+        { label: "设置…", palette: "settings preferences 外观", onClick: () => openSettings() },
         { label: "AI 服务设置…", onClick: () => openSettings("ai") },
-        ...THEMES.map((theme, index) => ({ label: `主题：${theme.label}`, separatorBefore: index === 0, checked: preferences.theme === theme.value, onClick: () => updatePreferences({ ...preferences, theme: theme.value }) })),
+        { label: "主题：跟随系统", separatorBefore: true, checked: preferences.theme === "system", onClick: () => updatePreferences({ ...preferences, theme: "system" }) },
+        ...THEMES.map((theme) => ({ label: `主题：${theme.label}`, checked: preferences.theme === theme.value, onClick: () => updatePreferences({ ...preferences, theme: theme.value }) })),
         { label: "界面字号：增大", separatorBefore: true, disabled: preferences.uiFontSize >= 18, onClick: () => updatePreferences({ ...preferences, uiFontSize: preferences.uiFontSize + 1 }) },
         { label: "界面字号：减小", disabled: preferences.uiFontSize <= 12, onClick: () => updatePreferences({ ...preferences, uiFontSize: preferences.uiFontSize - 1 }) },
         { label: "界面字号：重置", onClick: () => updatePreferences({ ...preferences, uiFontSize: 14 }) },
@@ -2038,7 +2042,7 @@ function App() {
       id: "help",
       label: "帮助(H)",
       items: [
-        { label: "使用指南…", shortcut: "F1", onClick: () => openGuide() },
+        { label: "使用指南…", palette: "help 帮助", shortcut: "F1", onClick: () => openGuide() },
         { label: "终端里使用 AI…", onClick: () => openGuide("ai") },
         { label: "首次启动介绍…", onClick: () => setOnboardingVisible(true) },
         { label: "检查更新…", separatorBefore: true, onClick: openUpdateSettings },
@@ -2049,67 +2053,33 @@ function App() {
 
   const terminalAvailable = Boolean(activeTab && activeTab.session.kind !== "remoteDesktop");
   const toolbarGroups: ToolbarGroup[] = [
-    { label: "会话", actions: [
-      { id: "new", label: "新建", tooltip: "新建 SSH 会话", icon: <Plus size={16} />, onClick: openSshSessionEditor, showLabel: true },
+    { label: "会话工具", actions: [
+      { label: "文件", tooltip: "SFTP 文件", icon: <FolderOpen />, disabled: !terminalAvailable, active: sftpVisible, onClick: () => setSftpVisible(v => !v) },
+      { label: "资源", tooltip: "Linux 主机资源", icon: <Activity />, disabled: !terminalAvailable, active: sideTool === "resources", onClick: () => setSideTool(v => v === "resources" ? null : "resources") },
+      { label: "助手", tooltip: "AI 助手", icon: <Bot />, active: aiVisible, onClick: () => setSideTool(v => v === "ai" ? null : "ai") },
     ] },
-    { label: "终端", actions: [
-      { id: "copy", label: "复制选中内容", tooltip: `复制选中内容 · ${isMacOS() ? "⌘C" : "Ctrl+Shift+C"}`, icon: <Copy size={16} />, onClick: () => runTerminalAction("copy"), disabled: !terminalAvailable },
-      { id: "paste", label: "粘贴到终端", tooltip: `粘贴到终端 · ${isMacOS() ? "⌘V" : "Ctrl+Shift+V"}`, icon: <ClipboardPaste size={16} />, onClick: () => runTerminalAction("paste"), disabled: !terminalAvailable },
-      { id: "find", label: "查找终端内容", tooltip: `查找终端内容 · ${isMacOS() ? "⌘F" : "Ctrl+Shift+F"}`, icon: <Search size={16} />, onClick: () => runTerminalAction("find"), disabled: !terminalAvailable },
+    { label: "工作区工具", actions: [
+      { label: "命令", tooltip: "命令中心", icon: <Command />, onClick: () => setCommandCenterVisible(true) },
+      { label: "传输", tooltip: "传输管理器", icon: <ArrowDownUp />, onClick: () => openTransferManager() },
     ] },
-    { label: "文件与命令", actions: [
-      { id: "files", label: "文件", tooltip: "SFTP 文件传输面板", icon: <TransferArrowsIcon />, onClick: () => setSftpVisible((current) => !current), disabled: !terminalAvailable, active: sftpVisible, showLabel: true },
-      { id: "commands", label: "命令中心", tooltip: `命令中心 · ${isMacOS() ? "⌘⇧P" : "Ctrl+Shift+P"}`, icon: <Command size={16} />, onClick: () => setCommandCenterVisible(true), showLabel: true },
-      { id: "ai", label: "AI 助手", tooltip: `AI 助手 · ${IS_MACOS ? "⌘⇧I" : "Ctrl+Shift+I"}`, icon: <Bot size={16} />, onClick: () => setSideTool((current) => current === "ai" ? null : "ai"), active: aiVisible, showLabel: true },
-      { id: "guide", label: "使用指南", tooltip: "按任务学习连接、传文件和 AI · F1", icon: <BookOpen size={16} />, onClick: () => openGuide(), showLabel: true },
-    ] },
-    { label: "会话与网络", secondary: true, actions: [
-      { id: "desktop", label: "新建远程桌面", icon: <ScreenShare size={16} />, onClick: openRemoteDesktopEditor },
-      { id: "transfer", label: "传输任务", icon: <TaskQueueIcon />, onClick: () => openTransferManager() },
-      { id: "forward", label: "端口转发", icon: <Globe2 size={16} />, onClick: () => setPortForwardVisible((current) => !current), disabled: !activeTabConnected || !terminalAvailable, active: portForwardVisible },
-      { id: "remote", label: "远程桌面", icon: <Monitor size={16} />, onClick: () => setRemoteDesktopVisible((current) => !current), disabled: !activeTabConnected, active: remoteDesktopVisible },
-      { id: "connections", label: "连接管理", tooltip: `连接管理 · 已连接 ${tabs.filter((tab) => tab.state === "connected").length}/${tabs.length}`, icon: <Activity size={16} />, onClick: () => setConnectionManagerVisible(true) },
-    ] },
-    { label: "终端与 AI 操作", secondary: true, actions: [
-      { id: "saveLog", label: "保存终端日志", icon: <FileText size={16} />, onClick: () => runTerminalAction("saveLog"), disabled: !terminalAvailable },
-      { id: "clear", label: "清空终端屏幕", icon: <Eraser size={16} />, onClick: () => runTerminalAction("clear"), disabled: !terminalAvailable },
-      { id: "history", label: "命令历史", icon: <History size={16} />, onClick: () => setHistoryVisible(true) },
-      { id: "batch", label: "批量命令", icon: <SendHorizontal size={16} />, onClick: () => setBatchCommandVisible(true) },
-      { id: "explain", label: "AI 解释选区", icon: <Bot size={16} />, onClick: () => runTerminalAction("aiExplain"), disabled: !terminalAvailable },
+    { label: "应用", actions: [
+      { label: "设置", tooltip: "设置", icon: <Settings2 />, onClick: () => openSettings() },
     ] },
   ];
 
   return (
-    <main className="app-shell">
-      <div className="title-bar" data-tauri-drag-region>
-        <span className="title-bar-logo"><AppLogo /></span>
-        <span className="title-bar-text">{activeTab ? `${getTabLabel(activeTab)} · XSH` : "XSH"}</span>
-        <WindowControls />
-      </div>
-      <MenuBar menus={menuBarMenus} />
-      <AppToolbar groups={toolbarGroups}>
-        <QuickConnect sessions={sessions} onOpen={openSession} onCreate={(address) => { openSshSessionEditor(); setQuickConnectAddress(address); }} />
-      </AppToolbar>
-
-      <div className={`workspace ${sidebarVisible ? "" : "sidebar-hidden"}`}>
-        {/* XShell-style split strip: the session-manager tab owns the left
-         * grid cell (directly above the sidebar), while session tabs live in
-         * the terminal column so they never crowd the left cluster. */}
-        <button
-          type="button"
-          className={`terminal-tab sidebar-pin-tab ${sidebarVisible ? "active" : ""}`}
-          onClick={toggleSidebar}
-          title={`${sidebarVisible ? "隐藏" : "显示"}会话管理器 · macOS ⌘B / Windows Ctrl+Shift+B`}
-          aria-label={`${sidebarVisible ? "隐藏" : "显示"}会话管理器`}
-        >
-          <Pin size={11} />
-          <span>会话管理器</span>
-        </button>
-        <div className="tab-bar">
-          <div className="tabs-scroll">
+    <main className="app-shell workbench">
+      <header className="workbench-titlebar" data-tauri-drag-region>
+        <MenuBar menus={menuBarMenus} />
+        {!sidebarVisible && <button className="workbench-icon-button" onClick={toggleSidebar} aria-label="显示会话管理器" title="显示会话管理器"><PanelLeftOpen size={17} /></button>}
+        <div className="tab-bar workbench-tabs" data-tauri-drag-region>
+          <div className="tabs-scroll" data-tauri-drag-region>
+            {!tabs.length && <span className="workbench-home" data-tauri-drag-region><LayoutGrid size={15} />工作台</span>}
             {tabs.map((tab) => (
               <button
                 key={tab.id}
+                ref={tab.id === activeTabId ? activeTabButton : undefined}
+                aria-pressed={tab.id === activeTabId}
                 className={`terminal-tab ${activeTabId === tab.id ? "active" : ""} ${draggedTabId === tab.id ? "dragging" : ""} ${tab.locked ? "locked" : ""} ${tab.color ? "has-custom-color" : ""} ${tab.alert ? "triggered" : ""}`}
                 style={tab.color ? { "--tab-accent": tab.color } as CSSProperties : undefined}
                 draggable
@@ -2161,22 +2131,31 @@ function App() {
                 )}
               </button>
             ))}
-            <button className="tab-new-button" onClick={() => setEditorSession(null)} title="新建会话标签"><Plus size={15} /></button>
+            <button className="tab-new-button" onClick={openSshSessionEditor} title="新建会话标签" aria-label="新建会话标签"><Plus size={15} /></button>
           </div>
-          <div className="pane-controls" title="终端布局">
-            <button className={paneLayout === "single" ? "active" : ""} onClick={() => updatePaneLayout("single")} data-tooltip="单终端" aria-label="单终端"><Square size={13} /></button>
-            <button className={paneLayout === "vertical" ? "active" : ""} onClick={() => updatePaneLayout("vertical")} data-tooltip="左右分屏" aria-label="左右分屏"><Columns2 size={13} /></button>
-            <button className={paneLayout === "horizontal" ? "active" : ""} onClick={() => updatePaneLayout("horizontal")} data-tooltip="上下分屏 · macOS ⌘⌥J / Windows Ctrl+Alt+J" aria-label="上下分屏"><Rows2 size={13} /></button>
-            {paneLayout !== "single" && (
-              <select value={secondaryTabId ?? ""} onChange={(event) => setSecondaryTabId(event.target.value || null)} title="选择分屏会话">
-                <option value="">选择第二个会话</option>
-                {tabs.filter((tab) => tab.id !== activeTabId).map((tab) => <option key={tab.id} value={tab.id}>{getTabLabel(tab)}</option>)}
+          {!!tabs.length && <div className="pane-controls" aria-label="终端布局">
+            {paneLayout !== "single" && <>
+              <select value={secondaryTabId ?? ""} onChange={e => setSecondaryTabId(e.target.value || null)} aria-label="选择分屏会话">
+                {tabs.filter(tab => tab.id !== activeTabId).map(tab => <option key={tab.id} value={tab.id}>{getTabLabel(tab)}</option>)}
               </select>
-            )}
-            <button className={broadcastEnabled ? "active" : ""} onClick={() => setBroadcastEnabled((value) => !value)} data-tooltip={broadcastEnabled ? "关闭命令广播" : "开启命令广播"} aria-label="命令广播"><Radio size={13} /></button>
-          </div>
+              <button onClick={() => updatePaneLayout("single")} title="返回单终端" aria-label="单终端"><Square size={15} /></button>
+            </>}
+            <button disabled={!canSplit} aria-pressed={paneLayout === "vertical"} onClick={() => updatePaneLayout("vertical")} title={splitLabel("左右分屏")} aria-label={splitLabel("左右分屏")}><Columns2 size={15} /></button>
+            <button disabled={!canSplit} aria-pressed={paneLayout === "horizontal"} onClick={() => updatePaneLayout("horizontal")} title={splitLabel("上下分屏")} aria-label={splitLabel("上下分屏")}><Rows2 size={15} /></button>
+            {terminalAvailable && <button title="终端操作" aria-label="终端操作" aria-haspopup="menu" onClick={event => {
+              const { right, bottom } = event.currentTarget.getBoundingClientRect();
+              window.dispatchEvent(new CustomEvent("xsh:terminal-action", { detail: { kind: "tools", x: right, y: bottom + 4, opener: event.currentTarget } }));
+            }}><Ellipsis size={17} /></button>}
+          </div>}
         </div>
+        <QuickConnect sessions={sessions} onOpen={openSession} onCreate={address => { openSshSessionEditor(); setQuickConnectAddress(address); }} />
+        <button className="workbench-icon-button" aria-label="工作区操作面板" title={IS_MACOS ? "工作区操作面板 (⌘⇧K)" : "工作区操作面板 (Ctrl+Shift+K)"} onClick={() => setPaletteVisible(true)}><Search size={17} /></button>
+        <WindowControls />
+      </header>
+
+      <div className={`workspace ${sidebarVisible ? "" : "sidebar-hidden"}`}>
         {sidebarVisible && <SessionSidebar
+          onCollapse={toggleSidebar}
           groups={groups}
           sessions={sessions}
           activeSessionId={activeTab?.session.id}
@@ -2235,7 +2214,7 @@ function App() {
                 <TerminalPaneHost
                   key={`${tab.id}:${tab.connectionVersion}`}
                   tab={tab}
-                  preferences={preferences}
+                  preferences={terminalPreferences}
                   visible={paneVisible}
                   focused={tab.id === activeTabId}
                   connectionEnabled={tab.state !== "queued"}
@@ -2263,14 +2242,24 @@ function App() {
                 role="separator"
                 aria-orientation={paneLayout === "vertical" ? "vertical" : "horizontal"}
                 aria-label="调整终端分屏比例"
-                title="拖拽调整分屏比例，双击恢复 50%"
+                tabIndex={0}
+                aria-valuemin={MIN_SPLIT_RATIO} aria-valuemax={MAX_SPLIT_RATIO} aria-valuenow={splitRatio}
+                aria-valuetext={`${splitRatio}%`}
+                title="拖拽或按方向键调整分屏比例，双击恢复 50%"
+                onKeyDown={(event) => {
+                  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                  const [less, more] = paneLayout === "vertical" ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"];
+                  if (event.key !== less && event.key !== more) return;
+                  event.preventDefault();
+                  updateSplitRatio(splitRatio + (event.key === more ? 5 : -5));
+                }}
                 onPointerDown={beginSplitResize}
                 onDoubleClick={() => updateSplitRatio(50)}
               />
             )}
             {!activeTab && (
               <WelcomePanel sessions={sessions} onOpen={openSession} onCreate={openSshSessionEditor} onRestoreWorkspace={() => setWorkspaceManagerVisible(true)}
-                onOpenGuide={openGuide} onOpenFiles={() => openGuide("files")} onOpenAi={() => setSideTool("ai")} />
+                onOpenGuide={openGuide} />
             )}
           </div>
           <QuickCommandBar
@@ -2293,8 +2282,7 @@ function App() {
             expanded={sftpVisible && fileWorkspaceExpanded}
             onCollapseFiles={() => setFileWorkspaceExpanded(false)}
             onOpenAiSettings={() => openSettings("ai")}
-            canShowFiles={Boolean(activeTab && activeTab.session.kind !== "remoteDesktop")}
-            onSelect={setSideTool} onClose={() => setSideTool(null)}>
+            onClose={() => setSideTool(null)}>
             {sftpVisible && activeTab && activeTab.session.kind !== "remoteDesktop" && (
               <Suspense fallback={<div className="panel-message">正在加载 SFTP…</div>}>
                 <SftpPanel key={`${activeTab.session.id}:${activeTab.session.username}@${activeTab.session.host}:${activeTab.session.port}`} session={activeTab.session}
@@ -2310,6 +2298,10 @@ function App() {
                   onClose={() => setSftpVisible(false)} onToast={setToast} />
               </Suspense>
             )}
+            {sideTool === "resources" && activeTab && activeTab.session.kind !== "remoteDesktop" && <Suspense fallback={<div className="panel-message">正在加载主机资源…</div>}>
+              <HostResourcePanel key={`${activeTab.id}:${connectionIds[activeTab.id] ?? ""}:${activeTab.state}`}
+                name={getTabLabel(activeTab)} connectionId={activeTab.state === "connected" ? connectionIds[activeTab.id] ?? null : null} />
+            </Suspense>}
             {(aiVisible || aiPanelMounted) && <div className="right-tool-page" hidden={!aiVisible}>
               <Suspense fallback={<div className="panel-message">正在加载 AI 助手…</div>}>
                 <AiAssistantPanel
@@ -2328,6 +2320,7 @@ function App() {
           </RightToolPanel>
         )}
         </div>
+        <AppToolbar groups={toolbarGroups} />
       </div>
 
       {tabContextMenu && (() => {
@@ -2443,6 +2436,9 @@ function App() {
         />
       )}
 
+      {paletteVisible && <WorkspacePalette menus={menuBarMenus} sessions={sessions}
+        tabs={tabs.map(tab => ({ id: tab.id, name: getTabLabel(tab), session: tab.session }))}
+        onOpen={openSession} onFocusTab={focusTab} onClose={() => setPaletteVisible(false)} />}
       {commandCenterVisible && (
         <CommandCenterModal
           commands={commands}

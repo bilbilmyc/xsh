@@ -67,3 +67,38 @@ test("reset clears retained output and the truncation state", () => {
   assert.equal(buffer.wasTrimmed, false);
   assert.equal(buffer.byteLength, bytes(`${secondHeader}ok`));
 });
+
+test("retains chronological UTF-8 text across small writes, large blocks and trimming", () => {
+  const header = "SSH\n";
+  const ending = "文🙂x".repeat(800);
+  const limit = bytes(header + SESSION_LOG_TRUNCATION_MARKER + ending);
+  const buffer = new BoundedSessionLogBuffer(limit);
+  buffer.reset(header);
+  for (let i = 0; i < 6000; i++) buffer.append("a");
+  buffer.append("b".repeat(5500));
+  for (const character of ending) buffer.append(character);
+  assert.equal(buffer.toString(), header + SESSION_LOG_TRUNCATION_MARKER + ending);
+  assert.equal(buffer.byteLength, limit);
+});
+
+test("joins a surrogate pair split between writes and trims it as one code point", () => {
+  for (const prefix of ["short", "x".repeat(4095)]) {
+    const limit = bytes(SESSION_LOG_TRUNCATION_MARKER) + 4;
+    const buffer = new BoundedSessionLogBuffer(limit);
+    buffer.reset("");
+    buffer.append("go \ud83d");
+    buffer.append("\ude42");
+    assert.equal(buffer.toString(), "go 🙂");
+    assert.equal(buffer.byteLength, 7);
+    buffer.append("z".repeat(limit + 1));
+    buffer.append(prefix + "\ud83d");
+    assert.equal(buffer.byteLength, bytes(buffer.toString()));
+    buffer.append("\ude42");
+    assert.equal(buffer.toString(), SESSION_LOG_TRUNCATION_MARKER + "🙂");
+    assert.equal(buffer.byteLength, limit);
+    buffer.append("!");
+    assert.equal(buffer.toString(), SESSION_LOG_TRUNCATION_MARKER + "!");
+    assert.equal(buffer.byteLength, bytes(buffer.toString()));
+    assert.ok(buffer.byteLength <= limit);
+  }
+});

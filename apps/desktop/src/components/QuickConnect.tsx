@@ -1,5 +1,5 @@
 import { useId, useRef, useState } from "react";
-import { ArrowRight, Search } from "lucide-react";
+import { ArrowRight, TerminalSquare } from "lucide-react";
 import type { SavedSession } from "../types";
 import { parseQuickConnectAddress, type QuickConnectAddress } from "../quick-connect";
 
@@ -33,7 +33,7 @@ export function QuickConnect({ sessions, onOpen, onCreate }: QuickConnectProps) 
     <div className={`toolbar-address quick-connect ${open ? "open" : ""}`}
       onBlurCapture={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false); }}
       onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); finish(); } }}>
-      <Search size={14} aria-hidden="true" />
+      <TerminalSquare size={15} aria-hidden="true" />
       <input
         ref={inputRef}
         role="combobox"
@@ -42,7 +42,7 @@ export function QuickConnect({ sessions, onOpen, onCreate }: QuickConnectProps) 
         aria-controls={open ? listId : undefined}
         aria-autocomplete="list"
         aria-activedescendant={open ? `${listId}-${selected}` : undefined}
-        placeholder="快速连接 · user@host:22"
+        placeholder="连接到主机…"
         value={value}
         spellCheck={false}
         onChange={(event) => { setValue(event.target.value); setSelected(0); setError(null); }}

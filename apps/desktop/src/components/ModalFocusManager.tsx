@@ -39,7 +39,11 @@ export function ModalFocusManager() {
           .filter((element) => element.getClientRects().length > 0);
         for (const backdrop of backdrops) {
           if (openers.has(backdrop)) continue;
-          openers.set(backdrop, previousFocus);
+          // A palette command can replace one dialog with another in the same
+          // commit. Carry the original opener through that handoff.
+          const opener = active && !backdrops.includes(active) && active.contains(previousFocus)
+            ? openers.get(active) ?? null : previousFocus;
+          openers.set(backdrop, opener);
           backdrop.tabIndex = -1;
           const card = backdrop.querySelector<HTMLElement>('[role="dialog"], [role="alertdialog"]') ?? backdrop.firstElementChild;
           if (card instanceof HTMLElement) {

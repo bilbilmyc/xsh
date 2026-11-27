@@ -1,0 +1,9 @@
+.host-resources { padding: 16px; overflow: auto; color: var(--text); }
+.host-resources header strong { overflow-wrap: anywhere; color: var(--muted); font: var(--font-sm)/1.4 var(--mono-font); }
+.host-resources h3 { border-top: 1px solid var(--line-soft); padding-top: 16px; margin: 16px 0 7px; font-size: var(--font-sm); }
+.host-resources p { margin: 6px 0; overflow-wrap: anywhere; }
+.host-resources meter { display: block; width: 100%; height: 12px; accent-color: var(--accent); }
+.host-resources small { display: block; margin-top: 14px; color: var(--muted); }
+.host-load { display: grid; grid-template-columns: repeat(3, 1fr); margin: 0; }
+.host-load dt { font-size: var(--font-xs); color: var(--muted); }
+.host-load dd { margin: 4px 0; font: 600 18px/1.3 var(--mono-font); color: var(--text-strong); }

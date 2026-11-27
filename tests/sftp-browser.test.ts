@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { browseRemoteEntries, remoteBreadcrumbs, selectBrowserPaths } from "../apps/desktop/src/sftp-browser.ts";
+import { browseRemoteEntries, remoteBreadcrumbs, selectBrowserPaths, visitDirectory } from "../apps/desktop/src/sftp-browser.ts";
 import type { RemoteEntry } from "../apps/desktop/src/types.ts";
 
 function entry(name: string, fileType: RemoteEntry["fileType"] = "file", size = 0, modifiedAtUnix: number | null = null): RemoteEntry {
@@ -8,6 +8,24 @@ function entry(name: string, fileType: RemoteEntry["fileType"] = "file", size = 
 }
 
 const plainClick = { shiftKey: false, ctrlKey: false, metaKey: false };
+test("back and forward survive refresh and a new directory branches at the current visit", () => {
+  const first = visitDirectory({ paths: [], index: -1 }, "/srv");
+  const second = visitDirectory(first, "/var/log");
+  const back = visitDirectory(second, "/srv", 0);
+  assert.equal(visitDirectory(back, "/srv"), back);
+  assert.deepEqual(visitDirectory(back, "/var/log", 1), second);
+  assert.deepEqual(visitDirectory(back, "/opt"), { paths: ["/srv", "/opt"], index: 1 });
+  assert.deepEqual(visitDirectory(back, "/new-symlink-target", 1).paths, ["/srv", "/new-symlink-target"]);
+});
+
+test("directory history evicts oldest paths without moving the cursor off the last visit", () => {
+  let history = visitDirectory({ paths: [], index: -1 }, "/");
+  for (let i = 1; i <= 60; i++) history = visitDirectory(history, "/" + i);
+  assert.equal(history.paths.length, 50);
+  assert.equal(history.paths[0], "/11");
+  assert.equal(history.paths[history.index], "/60");
+});
+
 test("both file panes select directories and extend a visible range with the same anchor", () => {
   const visible = ["/app", "/logs", "/readme"];
   const first = selectBrowserPaths(visible, new Set(), null, "/app", plainClick);

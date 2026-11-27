@@ -1,5 +1,12 @@
 export const THEME_IDS = ["light", "midnight", "graphite", "dusk", "nord", "forest", "sand", "ivory", "black", "white"] as const;
 export type AppTheme = typeof THEME_IDS[number];
+export type ThemePreference = AppTheme | "system";
+export const SYSTEM_LIGHT_QUERY = "(prefers-color-scheme: light)";
+
+export function resolveAppTheme(choice: ThemePreference): AppTheme {
+  if (choice !== "system") return choice;
+  return globalThis.matchMedia?.(SYSTEM_LIGHT_QUERY).matches ? "light" : "midnight";
+}
 export type ThemeAccent = "cyan" | "blue" | "green" | "orange" | "purple";
 
 interface ThemeColors {
@@ -53,22 +60,22 @@ export interface ThemeDefinition {
 export const THEMES: readonly ThemeDefinition[] = [
   {
     value: "light", label: "浅色", description: "浅色 · 经典白底与中性灰边栏", scheme: "light", extended: false,
-    colors: { deep: "#eef2f5", background: "#ffffff", panel: "#f7f9fb", raised: "#ffffff", hover: "#edf4f7", active: "#dff1f6", line: "#d5dee5", lineSoft: "#e8eef2", text: "#273746", strong: "#15232e", muted: "#667786", faint: "#84929d", chrome: "#f0f0f0", chromeRaised: "#ececec" },
+    colors: { deep: "#eef2f5", background: "#ffffff", panel: "#f7f9fb", raised: "#ffffff", hover: "#edf4f7", active: "#dff1f6", line: "#d5dee5", lineSoft: "#e8eef2", text: "#273746", strong: "#15232e", muted: "#4f6271", faint: "#586b79", chrome: "#f0f0f0", chromeRaised: "#ececec" },
     terminal: terminalPalette("#fbfcfe", "#263746", "#087ea4", "#b8e1ee", LIGHT_ANSI),
   },
   {
     value: "midnight", label: "深海", description: "深色 · 原有蓝黑高对比工作区", scheme: "dark", extended: false,
-    colors: { deep: "#080b10", background: "#0c1118", panel: "#101720", raised: "#151e29", hover: "#192431", active: "#1b2c3d", line: "#22303e", lineSoft: "#192430", text: "#dbe4ed", strong: "#f4f7fa", muted: "#8090a2", faint: "#59697a", chrome: "#121a24", chromeRaised: "#16202c" },
+    colors: { deep: "#080b10", background: "#0c1118", panel: "#101720", raised: "#151e29", hover: "#192431", active: "#1b2c3d", line: "#22303e", lineSoft: "#192430", text: "#dbe4ed", strong: "#f4f7fa", muted: "#9aabbd", faint: "#8191a2", chrome: "#121a24", chromeRaised: "#16202c" },
     terminal: terminalPalette("#0b0f14", "#f0f4f8", "#7dd3fc", "#2f6685", LEGACY_DARK_ANSI),
   },
   {
     value: "graphite", label: "石墨", description: "深色 · 中性灰黑，减少色彩干扰", scheme: "dark", extended: false,
-    colors: { deep: "#0d0f11", background: "#111315", panel: "#16191c", raised: "#1c2024", hover: "#23282d", active: "#293139", line: "#30363c", lineSoft: "#24292e", text: "#e2e5e8", strong: "#ffffff", muted: "#9aa3ab", faint: "#707981", chrome: "#16191c", chromeRaised: "#1b1f23" },
+    colors: { deep: "#0d0f11", background: "#111315", panel: "#16191c", raised: "#1c2024", hover: "#23282d", active: "#293139", line: "#30363c", lineSoft: "#24292e", text: "#e2e5e8", strong: "#ffffff", muted: "#9aa3ab", faint: "#9099a2", chrome: "#16191c", chromeRaised: "#1b1f23" },
     terminal: terminalPalette("#111315", "#f0f4f8", "#7dd3fc", "#2f6685", LEGACY_DARK_ANSI),
   },
   {
     value: "dusk", label: "暮色", description: "深色 · 原有暗紫背景与柔和层次", scheme: "dark", extended: false,
-    colors: { deep: "#0c0b12", background: "#100f18", panel: "#161522", raised: "#1d1b2a", hover: "#262337", active: "#302b47", line: "#373249", lineSoft: "#282438", text: "#e6e1f0", strong: "#fffaff", muted: "#a39ab5", faint: "#746d85", chrome: "#161522", chromeRaised: "#1b1928" },
+    colors: { deep: "#0c0b12", background: "#100f18", panel: "#161522", raised: "#1d1b2a", hover: "#262337", active: "#302b47", line: "#373249", lineSoft: "#282438", text: "#e6e1f0", strong: "#fffaff", muted: "#a39ab5", faint: "#958ba6", chrome: "#161522", chromeRaised: "#1b1928" },
     terminal: terminalPalette("#100f18", "#f0f4f8", "#7dd3fc", "#2f6685", LEGACY_DARK_ANSI),
   },
   {
@@ -159,12 +166,12 @@ export function isTerminalTheme(value: unknown): value is TerminalTheme {
   return value === "xsh-dark" || TERMINAL_THEMES.some((theme) => theme.value === value);
 }
 
-export function resolveTerminalTheme(profileTheme: string, appTheme: AppTheme, globalTheme: TerminalTheme = "xsh-dark") {
+export function resolveTerminalTheme(profileTheme: string, appTheme: ThemePreference, globalTheme: TerminalTheme = "xsh-dark") {
   const profile = TERMINAL_THEMES.find((theme) => theme.value === profileTheme);
   const global = TERMINAL_THEMES.find((theme) => theme.value === globalTheme);
   // xterm keeps its standard 6×6×6 color cube and grayscale (indices 16–255).
   // Only the default colors and the first 16 ANSI colors vary with the theme.
-  return { ...(profile?.palette ?? global?.palette ?? getTheme(appTheme).terminal) };
+  return { ...(profile?.palette ?? global?.palette ?? getTheme(resolveAppTheme(appTheme)).terminal) };
 }
 
 const XTERM_CUBE_LEVELS = [0, 95, 135, 175, 215, 255];

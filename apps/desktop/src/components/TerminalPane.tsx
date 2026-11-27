@@ -4,12 +4,11 @@ import { Channel } from "@tauri-apps/api/core";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
-import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
-import { Activity, Bot, ChevronDown, ChevronUp, Copy, Minus, Plus, RefreshCw, Search, Sparkles, X } from "lucide-react";
+import { Activity, ArrowDownToLine, Bot, CaseSensitive, ChevronDown, ChevronUp, Copy, History, Minus, Plus, RefreshCw, RotateCcw, Search, Sparkles, WholeWord, X } from "lucide-react";
 import { api } from "../api";
 import { writeClipboardText } from "../clipboard";
-import { ContextMenu } from "./ContextMenu";
+import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import type { AppPreferences } from "../preferences";
 import { isTerminalEvent, type SavedSession, type TerminalEvent } from "../types";
 import { decodeTerminalKeyMapping, normalizeTerminalCommand } from "../terminal-command";
@@ -85,14 +84,14 @@ export function TerminalPane({
 }: TerminalPaneProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
+  const webglTerminalRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const connectionIdRef = useRef<string | null>(null);
   const connectionEnabledRef = useRef(connectionEnabled);
   connectionEnabledRef.current = connectionEnabled;
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
-  // Resumes deferred terminal writes when the pane becomes visible again.
-  const resumeOutputRef = useRef<(() => void) | null>(null);
+  const rescheduleOutputRef = useRef<(() => void) | null>(null);
   const reconnectRef = useRef<(() => void) | null>(null);
   const lastCommandIdRef = useRef<string | null>(null);
   const [connectionEpoch, setConnectionEpoch] = useState(0);
@@ -100,9 +99,12 @@ export function TerminalPane({
   const [connectionNotice, setConnectionNotice] = useState<string | null>(null);
   const [searchVisible, setSearchVisible] = useState(false);
   const [searchValue, setSearchValue] = useState("");
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const [searchFlags, setSearchFlags] = useState({ caseSensitive: false, wholeWord: false });
   const [searchResults, setSearchResults] = useState<{ index: number; count: number } | null>(null);
-  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
-  const [selectedCharacters, setSelectedCharacters] = useState(0);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number; y: number; tools?: boolean; trigger?: HTMLElement; selected?: number;
+  } | null>(null);
   const [authChallenge, setAuthChallenge] = useState<{ challengeId: string; prompts: Array<{ prompt: string; echo: boolean }> } | null>(null);
   const [authResponses, setAuthResponses] = useState<string[]>([]);
   const searchAddonRef = useRef<SearchAddon | null>(null);
@@ -115,7 +117,6 @@ export function TerminalPane({
   preferencesRef.current = preferences;
   const sessionFontEnabled = preferences.useSessionTerminalFont;
   const baseFontSize = sessionFontEnabled ? session.terminal.fontSize || preferences.terminalFontSize : preferences.terminalFontSize;
-  const [currentFontSize, setCurrentFontSize] = useState(baseFontSize);
   const currentFontSizeRef = useRef(baseFontSize);
   const [promptTracker] = useState(() => new TerminalPromptTracker());
   const [executionLedger] = useState(() => new TerminalExecutionLedger(initialExecutions));
@@ -164,7 +165,6 @@ export function TerminalPane({
   const applyTerminalFontSize = (value: number) => {
     const next = Math.min(32, Math.max(10, Math.round(value)));
     currentFontSizeRef.current = next;
-    setCurrentFontSize(next);
     const terminal = terminalRef.current;
     if (terminal) terminal.options.fontSize = next;
     window.requestAnimationFrame(() => {
@@ -186,11 +186,15 @@ export function TerminalPane({
     let wakeCheckTimer: number | undefined;
     let selectionCopyTimer: number | undefined;
     let outputFlushFrame: number | undefined;
+    let outputFlushTimer: number | undefined;
     let promptFrame: number | undefined;
     let pendingOutput: PendingTerminalOutput[] = [];
     let pendingOutputHead = 0;
     let pendingOutputBytes = 0;
     const outputFrameBudgetBytes = 512 * 1024;
+    // xterm yields between write calls. Keep one parser turn no larger
+    // than a backend chunk even when several chunks arrive in one frame.
+    const outputWriteBudgetBytes = 64 * 1024;
     const outputStatsEnabled = import.meta.env.DEV;
     let outputBytesSinceSample = 0;
     let outputChunksSinceSample = 0;
@@ -221,7 +225,6 @@ export function TerminalPane({
       "",
     ].join("\n"));
 
-    const outputDecoder = createTextDecoder(session.terminal.encoding);
     const terminal = new Terminal({
       cursorBlink: true,
       cursorStyle: "block",
@@ -236,13 +239,13 @@ export function TerminalPane({
       scrollback: preferencesRef.current.useSessionTerminalScrollback
         ? session.terminal.scrollbackLines
         : preferencesRef.current.terminalScrollbackLines,
-      allowProposedApi: false,
+      // The search addon's match highlights call registerDecoration.
+      allowProposedApi: true,
       theme: resolveTerminalTheme(session.terminal.theme, preferences.theme, preferences.terminalTheme),
     });
     const fitAddon = new FitAddon();
     const searchAddon = new SearchAddon();
     const webLinksAddon = new WebLinksAddon();
-    const webglAddon = new WebglAddon();
     terminalRef.current = terminal;
     fitAddonRef.current = fitAddon;
     searchAddonRef.current = searchAddon;
@@ -251,16 +254,16 @@ export function TerminalPane({
     terminal.loadAddon(webLinksAddon);
     terminal.open(host);
     const publishPrompt = () => {
-      if (disposed || promptFrame !== undefined) return;
+      if (disposed || !visibleRef.current || document.hidden || promptFrame !== undefined) return;
       promptFrame = window.requestAnimationFrame(() => {
         promptFrame = undefined;
-        if (disposed) return;
+        if (disposed || !visibleRef.current || document.hidden) return;
         const next = promptTracker.snapshot(connectionIdRef.current, terminal.buffer.active);
         setPromptSnapshot((previous) => Object.keys(next).every((key) => next[key as keyof TerminalPromptSnapshot] === previous[key as keyof TerminalPromptSnapshot]) ? previous : next);
-        const screen = host.querySelector(".xterm-screen")?.getBoundingClientRect();
-        const pane = host.parentElement?.getBoundingClientRect();
+        const screen = next.phase === "prompt" ? host.querySelector(".xterm-screen")?.getBoundingClientRect() : null;
+        const pane = screen ? host.parentElement?.getBoundingClientRect() : null;
         let position: CSSProperties = { left: 10, bottom: 12 };
-        if (screen && pane && screen.height > 0 && next.phase === "prompt") {
+        if (screen && pane && screen.height > 0) {
           const buffer = terminal.buffer.active;
           const cursorRow = buffer.baseY + buffer.cursorY - buffer.viewportY;
           const cellHeight = screen.height / terminal.rows;
@@ -308,24 +311,16 @@ export function TerminalPane({
         ? { index: result.resultIndex, count: result.resultCount }
         : null);
     });
-    try {
-      terminal.loadAddon(webglAddon);
-    } catch {
-      // WebGL may be unavailable (disabled GPU, locked-down webview); the DOM
-      // renderer keeps working, just slower under heavy scroll.
-      webglAddon.dispose();
-    }
-
     // The quick-command bar is a sibling grid row. Wait for that row and the
     // native window scale to settle before measuring cells; fitting immediately
     // after open can leave one fractional, visibly black strip at the bottom.
     const fitTerminal = () => {
-      if (disposed) return;
+      if (disposed || !visibleRef.current) return;
       fitAddon.fit();
       if (fitFrame !== undefined) window.cancelAnimationFrame(fitFrame);
       fitFrame = window.requestAnimationFrame(() => {
         fitFrame = undefined;
-        if (!disposed) fitAddon.fit();
+        if (!disposed && visibleRef.current) fitAddon.fit();
       });
     };
     fitTerminal();
@@ -333,7 +328,6 @@ export function TerminalPane({
       fitTimer = undefined;
       fitTerminal();
     }, 80);
-    if (visible) terminal.focus();
 
     const reportOutputStats = (force = false) => {
       if (!outputStatsEnabled) return;
@@ -369,18 +363,9 @@ export function TerminalPane({
       pendingOutput = pendingOutput.slice(pendingOutputHead);
       pendingOutputHead = 0;
     };
-    const writeOutput = (
-      text: string,
-      acknowledgements: Map<OutputAcknowledge, number>,
-    ) => {
-      // Writing the already-decoded text skips xterm's own UTF-8 pass over
-      // the same bytes; acknowledgements stay byte-based via chunk records.
-      terminal.write(text, () => {
-        for (const [acknowledge, bytes] of acknowledgements) acknowledge(bytes);
-      });
-    };
     const flushOutput = (drainAll = false) => {
       outputFlushFrame = undefined;
+      outputFlushTimer = undefined;
       if (disposed) return;
       const startedAt = performance.now();
       const budget = drainAll ? Number.MAX_SAFE_INTEGER : outputFrameBudgetBytes;
@@ -389,56 +374,60 @@ export function TerminalPane({
         return;
       }
 
-      // Whole chunks only: backend chunks sit far below the frame budget, so
-      // a frame overshoots by at most one chunk, and byte accounting stays
-      // exactly aligned with chunk boundaries (what the flow window counts).
-      const acknowledgements = new Map<OutputAcknowledge, number>();
-      const parts: string[] = [];
       let flushedBytes = 0;
-      while (pendingOutputHead < pendingOutput.length) {
-        const chunk = pendingOutput[pendingOutputHead];
-        if (!drainAll && flushedBytes > 0 && flushedBytes + chunk.bytes > budget) break;
-        parts.push(chunk.text);
-        acknowledgements.set(
-          chunk.acknowledge,
-          (acknowledgements.get(chunk.acknowledge) ?? 0) + chunk.bytes,
-        );
-        flushedBytes += chunk.bytes;
-        pendingOutputHead += 1;
+      while (pendingOutputHead < pendingOutput.length && flushedBytes < budget) {
+        const first = pendingOutput[pendingOutputHead++];
+        let bytes = first.bytes;
+        let text = first.text;
+        while (pendingOutputHead < pendingOutput.length) {
+          const next = pendingOutput[pendingOutputHead];
+          if (next.acknowledge !== first.acknowledge || bytes + next.bytes > outputWriteBudgetBytes) break;
+          text += next.text;
+          bytes += next.bytes;
+          pendingOutputHead++;
+        }
+        terminal.write(text, () => first.acknowledge(bytes));
+        flushedBytes += bytes;
       }
       pendingOutputBytes -= flushedBytes;
-      if (parts.length > 0) {
-        writeOutput(parts.length === 1 ? parts[0] : parts.join(""), acknowledgements);
-      }
 
       compactPendingOutput();
       flushCountSinceSample += 1;
       flushBytesSinceSample += flushedBytes;
       flushDurationSinceSample += performance.now() - startedAt;
       reportOutputStats();
-      if (!disposed && pendingOutputBytes > 0 && !drainAll && visibleRef.current) {
-        outputFlushFrame = window.requestAnimationFrame(() => flushOutput(false));
-      }
+      if (!drainAll) scheduleOutputFlush();
     };
-    const flushPendingOutput = () => {
+    const cancelOutputFlush = () => {
       if (outputFlushFrame !== undefined) {
         window.cancelAnimationFrame(outputFlushFrame);
         outputFlushFrame = undefined;
       }
+      if (outputFlushTimer !== undefined) {
+        window.clearTimeout(outputFlushTimer);
+        outputFlushTimer = undefined;
+      }
+    };
+    const flushPendingOutput = () => {
+      cancelOutputFlush();
       while (!disposed && pendingOutputBytes > 0) flushOutput(true);
       reportOutputStats(true);
     };
     const scheduleOutputFlush = () => {
-      if (outputFlushFrame === undefined) {
+      if (disposed || pendingOutputBytes === 0 || outputFlushFrame !== undefined || outputFlushTimer !== undefined) return;
+      if (visibleRef.current && !document.hidden) {
         outputFlushFrame = window.requestAnimationFrame(() => flushOutput(false));
+      } else {
+        // rAF may stop entirely in a background window. Keep the SSH flow
+        // window moving, batching parse work without waking up idle tabs.
+        outputFlushTimer = window.setTimeout(() => flushOutput(false), 100);
       }
     };
-    resumeOutputRef.current = () => {
-      if (!disposed && pendingOutputBytes > 0) scheduleOutputFlush();
+    const rescheduleOutput = () => {
+      cancelOutputFlush();
+      scheduleOutputFlush();
     };
-    // While the pane is hidden, output is only logged (session log + triggers
-    // still run) and NOT acknowledged, so the backend's flow window pauses the
-    // stream; switching back to the pane drains what accumulated.
+    rescheduleOutputRef.current = rescheduleOutput;
     const queueOutput = (text: string, bytes: number, acknowledge: OutputAcknowledge) => {
       if (bytes === 0) return;
       pendingOutput.push({ text, bytes, acknowledge });
@@ -446,7 +435,7 @@ export function TerminalPane({
       outputBytesSinceSample += bytes;
       outputChunksSinceSample += 1;
       reportOutputStats();
-      if (visibleRef.current) scheduleOutputFlush();
+      scheduleOutputFlush();
     };
 
     // Input rides JSON as a plain string (≈1x size); the legacy number[]
@@ -674,9 +663,9 @@ export function TerminalPane({
       const copy = isCopyShortcut(event);
       const paste = isPasteShortcut(event);
       const search = isSearchShortcut(event);
-      const aiShortcut = event.shiftKey && !event.altKey && event.key.toLowerCase() === "i"
+      const workspaceShortcut = event.shiftKey && !event.altKey && ["i", "k"].includes(event.key.toLowerCase())
         && (isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey);
-      if (aiShortcut && (isMac || preferencesRef.current.terminalShortcutMode !== "remote-first")) return false;
+      if (workspaceShortcut && appShortcuts) return false;
       if (event.key === "F1" && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey && preferencesRef.current.terminalShortcutMode !== "remote-first") return false;
       const zoomAction = getZoomAction(event);
       if (zoomAction) {
@@ -710,7 +699,7 @@ export function TerminalPane({
       if (search) {
         event.preventDefault();
         event.stopImmediatePropagation();
-        setSearchVisible(true);
+        openTerminalSearch();
         return false;
       }
       return true;
@@ -795,11 +784,13 @@ export function TerminalPane({
     host.addEventListener("paste", nativePaste, true);
 
     const selectionDisposable = terminal.onSelectionChange(() => {
-      setSelectedCharacters(terminal.getSelection().length);
-      if (!preferencesRef.current.copyOnSelect || !terminal.hasSelection()) return;
       if (selectionCopyTimer !== undefined) window.clearTimeout(selectionCopyTimer);
+      // Search selects its active match, including during background output.
+      // Only a selection in the user's terminal should replace the clipboard.
+      if (!visibleRef.current || searchInputRef.current || !preferencesRef.current.copyOnSelect || !terminal.hasSelection()) return;
       selectionCopyTimer = window.setTimeout(() => {
         selectionCopyTimer = undefined;
+        if (!visibleRef.current || searchInputRef.current) return;
         const selection = terminal.getSelection();
         if (selection) void writeClipboardText(selection).catch(() => undefined);
       }, 120);
@@ -820,11 +811,11 @@ export function TerminalPane({
     });
 
     const resizeObserver = new ResizeObserver(() => {
-      if (disposed) return;
+      if (disposed || !visibleRef.current) return;
       if (fitFrame !== undefined) window.cancelAnimationFrame(fitFrame);
       fitFrame = window.requestAnimationFrame(() => {
         fitFrame = undefined;
-        if (!disposed) fitAddon.fit();
+        if (!disposed && visibleRef.current) fitAddon.fit();
       });
     });
     resizeObserver.observe(host);
@@ -928,6 +919,7 @@ export function TerminalPane({
       }
 
       const channel = new Channel<TerminalEvent | ArrayBuffer>();
+      const outputDecoder = createTextDecoder(session.terminal.encoding);
       const outputAcknowledger = new CumulativeTerminalOutputAcknowledger();
       let connectionEnded = false;
       const acknowledgeOutput: OutputAcknowledge = (bytes) => {
@@ -944,7 +936,7 @@ export function TerminalPane({
         if (message instanceof ArrayBuffer || message instanceof Uint8Array) {
           const bytes = message instanceof Uint8Array ? message : new Uint8Array(message);
           const output = outputDecoder.decode(bytes, { stream: true });
-          sessionLog.append(output, bytes.length);
+          sessionLog.append(output);
           const triggers = session.terminal.triggers ?? [];
           if (triggers.length > 0) {
             for (const match of triggerMatcher.match(output, triggers)) {
@@ -1107,7 +1099,9 @@ export function TerminalPane({
     };
 
     const handleVisibilityChange = () => {
+      rescheduleOutput();
       if (document.visibilityState !== "visible") return;
+      publishPrompt();
       fitTerminal();
       if (navigator.onLine === false && networkOnline) {
         handleOffline();
@@ -1134,15 +1128,14 @@ export function TerminalPane({
       connectPendingForNetwork = true;
       void connect();
     };
-    if (connectionEnabledRef.current) void connect();
-    else {
+    if (!connectionEnabledRef.current) {
       setConnectionNotice("等待连接资源…");
       reportState("queued");
     }
 
     return () => {
       disposed = true;
-      resumeOutputRef.current = null;
+      rescheduleOutputRef.current = null;
       connectGeneration += 1;
       if (resizeTimer) window.clearTimeout(resizeTimer);
       if (fitTimer) window.clearTimeout(fitTimer);
@@ -1152,7 +1145,7 @@ export function TerminalPane({
       if (noticeTimer) window.clearTimeout(noticeTimer);
       if (wakeCheckTimer) window.clearInterval(wakeCheckTimer);
       if (selectionCopyTimer) window.clearTimeout(selectionCopyTimer);
-      if (outputFlushFrame !== undefined) window.cancelAnimationFrame(outputFlushFrame);
+      cancelOutputFlush();
       if (promptFrame !== undefined) window.cancelAnimationFrame(promptFrame);
       publishPromptRef.current = null;
       sendCommandRef.current = null;
@@ -1166,6 +1159,7 @@ export function TerminalPane({
       pendingOutputHead = 0;
       pendingOutputBytes = 0;
       const connectionId = connectionIdRef.current;
+      connectionIdRef.current = null;
       if (connectionId) void api.disconnectTerminal(connectionId).catch(() => undefined);
       onConnectionChange?.(null);
       selectionDisposable.dispose();
@@ -1190,6 +1184,7 @@ export function TerminalPane({
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       reconnectRef.current = null;
       terminal.dispose();
+      webglTerminalRef.current = null;
       terminalRef.current = null;
       fitAddonRef.current = null;
       searchAddonRef.current = null;
@@ -1197,9 +1192,29 @@ export function TerminalPane({
   }, [session.id, session.updatedAt]);
 
   useEffect(() => {
+    const terminal = terminalRef.current;
+    if (!visible || !terminal || webglTerminalRef.current === terminal) return;
+    let cancelled = false;
+    // Start the connection and show xterm before loading the GPU renderer.
+    // Background tabs allocate a context only when first shown.
+    void import("@xterm/addon-webgl").then(({ WebglAddon }) => {
+      if (cancelled || terminalRef.current !== terminal) return;
+      webglTerminalRef.current = terminal;
+      const addon = new WebglAddon();
+      addon.onContextLoss(() => addon.dispose());
+      try {
+        terminal.loadAddon(addon);
+      } catch {
+        addon.dispose();
+      }
+    }).catch(() => { /* Keep the DOM renderer when WebGL is unavailable. */ });
+    return () => { cancelled = true; };
+  }, [visible, session.id, session.updatedAt]);
+
+  useEffect(() => {
     if (!connectionEnabled || connectionIdRef.current) return;
     reconnectRef.current?.();
-  }, [connectionEnabled]);
+  }, [connectionEnabled, session.id, session.updatedAt]);
 
   useEffect(() => {
     if (!command || command.id === lastCommandIdRef.current) return;
@@ -1229,7 +1244,6 @@ export function TerminalPane({
       ? session.terminal.fontSize || preferences.terminalFontSize
       : preferences.terminalFontSize;
     currentFontSizeRef.current = nextFontSize;
-    setCurrentFontSize(nextFontSize);
     terminal.options.fontSize = nextFontSize;
     terminal.options.lineHeight = preferences.terminalLineHeight;
     terminal.options.fontWeight = preferences.terminalFontWeight;
@@ -1238,21 +1252,22 @@ export function TerminalPane({
       ? session.terminal.scrollbackLines
       : preferences.terminalScrollbackLines;
     terminal.options.theme = resolveTerminalTheme(session.terminal.theme, preferences.theme, preferences.terminalTheme);
-    window.requestAnimationFrame(() => fitAddonRef.current?.fit());
+    window.requestAnimationFrame(() => { if (visibleRef.current) fitAddonRef.current?.fit(); });
   }, [preferences.terminalFontFamily, preferences.terminalFontSize, preferences.terminalLineHeight, preferences.terminalFontWeight, preferences.terminalFontWeightBold, preferences.terminalScrollbackLines, preferences.theme, preferences.terminalTheme, preferences.useSessionTerminalFont, preferences.useSessionTerminalScrollback, session.terminal.fontFamily, session.terminal.fontSize, session.terminal.scrollbackLines, session.terminal.theme]);
 
   useEffect(() => {
+    rescheduleOutputRef.current?.();
     if (!visible) {
       setContextMenu(null);
       return;
     }
-    resumeOutputRef.current?.();
+    publishPromptRef.current?.();
     const timer = window.setTimeout(() => {
       fitAddonRef.current?.fit();
-      terminalRef.current?.focus();
+      if (focused && !hostRef.current?.parentElement?.contains(document.activeElement)) terminalRef.current?.focus();
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [visible]);
+  }, [visible, focused]);
 
   const clearTerminal = () => {
     terminalRef.current?.clear();
@@ -1299,26 +1314,34 @@ export function TerminalPane({
 
   const openTerminalSearch = () => {
     setSearchVisible(true);
-    window.setTimeout(() => document.querySelector<HTMLInputElement>(".terminal-search input")?.focus(), 0);
+    searchInputRef.current?.focus();
   };
 
-  // Result counting only works when decorations are enabled in the search
-  // options; the gray overview-ruler marks are the cheapest way to opt in.
-  const TERMINAL_SEARCH_DECORATIONS = {
-    matchOverviewRuler: "#6b7280",
-    activeMatchColorOverviewRuler: "#eab308",
-  } as const;
   const closeTerminalSearch = () => {
     setSearchVisible(false);
+    setSearchValue("");
     setSearchResults(null);
     searchAddonRef.current?.clearDecorations();
     terminalRef.current?.focus();
   };
-  const runTerminalSearch = (direction: "next" | "previous", term: string, incremental = false) => {
-    if (!term) return;
-    const options = { incremental, decorations: TERMINAL_SEARCH_DECORATIONS };
+  const runTerminalSearch = (direction: "next" | "previous", term: string, incremental = false, flags = searchFlags) => {
+    const palette = terminalRef.current?.options.theme;
+    const options = {
+      ...flags, incremental,
+      decorations: {
+        matchBackground: palette?.selectionBackground, matchOverviewRuler: palette?.blue ?? "#6b7280",
+        activeMatchBorder: palette?.yellow, activeMatchColorOverviewRuler: palette?.yellow ?? "#eab308",
+      },
+    };
     if (direction === "next") searchAddonRef.current?.findNext(term, options);
     else searchAddonRef.current?.findPrevious(term, options);
+  };
+  const toggleSearchFlag = (flag: keyof typeof searchFlags) => {
+    const flags = { ...searchFlags, [flag]: !searchFlags[flag] };
+    setSearchFlags(flags);
+    searchAddonRef.current?.clearDecorations();
+    runTerminalSearch("next", searchValue, true, flags);
+    searchInputRef.current?.focus();
   };
 
   // The menu bar and toolbar live in the shell and have no refs into these
@@ -1327,9 +1350,15 @@ export function TerminalPane({
   useEffect(() => {
     if (!focused) return;
     const onShellCommand = (event: Event) => {
-      const detail = (event as CustomEvent<{ kind?: string; mode?: string }>).detail;
+      const detail = (event as CustomEvent<{ kind?: string; mode?: string; x?: number; y?: number; opener?: HTMLElement }>).detail;
       const kind = detail?.kind;
-      if (kind === "aiSelection" || kind === "aiRecentOutput") {
+      if (kind === "tools") {
+        const pane = hostRef.current?.getBoundingClientRect();
+        setContextMenu({
+          tools: true, x: detail.x ?? pane?.right ?? 8, y: detail.y ?? pane?.top ?? 8,
+          trigger: detail.opener, selected: terminalRef.current?.getSelection().length ?? 0,
+        });
+      } else if (kind === "aiSelection" || kind === "aiRecentOutput") {
         const mode = detail.mode;
         if (mode === "command" || mode === "explain" || mode === "diagnose") {
           if (kind === "aiSelection") requestAiContext(mode);
@@ -1377,28 +1406,32 @@ export function TerminalPane({
     }
   };
 
+  const terminalTools = (): ContextMenuItem[] => {
+    const zoomPrefix = IS_MACOS ? "⌘" : "Ctrl+Shift+";
+    const selected = contextMenu?.selected ?? 0;
+    return [
+      ...(selected ? [
+        { label: `复制选区（${selected.toLocaleString()} 字符）`, icon: <Copy />, onClick: () => void copyFromTerminal(terminalRef.current).catch(() => setConnectionNotice("复制失败，请重试。")) },
+        { label: "AI 解释选区", icon: <Bot />, onClick: () => requestAiContext("explain") },
+        { label: "AI 分析选中的报错", icon: <Activity />, onClick: () => requestAiContext("diagnose") },
+      ] : []),
+      { label: "查找终端内容", icon: <Search />, shortcut: IS_MACOS ? "⌘F" : "Ctrl+Shift+F", separatorBefore: selected > 0, onClick: openTerminalSearch },
+      { label: "命令建议", icon: <Sparkles />, shortcut: IS_MACOS ? "⌘⇧Space" : preferences.terminalShortcutMode !== "remote-first" ? "Ctrl+Shift+Space" : undefined, onClick: openCommandSuggestions },
+      { label: "命令执行记录", icon: <History />, onClick: () => setExecutionsVisible(true) },
+      { label: "放大字号", icon: <Plus />, shortcut: IS_MACOS ? "⌘+" : "Ctrl+Shift+=", separatorBefore: true, onClick: () => applyTerminalFontSize(currentFontSizeRef.current + 1) },
+      { label: "缩小字号", icon: <Minus />, shortcut: `${zoomPrefix}−`, onClick: () => applyTerminalFontSize(currentFontSizeRef.current - 1) },
+      { label: `还原字号（当前 ${currentFontSizeRef.current}）`, icon: <RotateCcw />, shortcut: `${zoomPrefix}0`, onClick: () => applyTerminalFontSize(baseFontSize) },
+      { label: "滚动到底部", icon: <ArrowDownToLine />, separatorBefore: true, onClick: () => { terminalRef.current?.scrollToBottom(); terminalRef.current?.focus(); } },
+      { label: "重新连接", icon: <RefreshCw />, onClick: () => reconnectRef.current?.() },
+    ];
+  };
+
   return (
     <div
       className={`terminal-pane ${visible ? "visible" : "hidden"} ${focused ? "focused" : ""}`}
       style={{ "--xsh-terminal-background": resolveTerminalTheme(session.terminal.theme, preferences.theme, preferences.terminalTheme).background } as CSSProperties}
       onPointerDownCapture={() => onFocus?.()}
     >
-      <div className="terminal-toolbar" role="toolbar" aria-label="终端工具栏">
-        <span className="terminal-toolbar-status">{selectedCharacters > 0 ? `已选 ${selectedCharacters.toLocaleString()} 字符` : ""}</span>
-        {selectedCharacters > 0 ? <>
-          <button type="button" className="terminal-selection-action" onMouseDown={(event) => event.preventDefault()} onClick={() => requestAiContext("explain")} title="仅把当前选区送到 AI 预览，不会自动联网" aria-label="AI 解释选区"><Bot size={13} /><span>解释</span></button>
-          <button type="button" className="terminal-selection-action" onMouseDown={(event) => event.preventDefault()} onClick={() => requestAiContext("diagnose")} title="用 AI 分析选中的报错，先预览再发送" aria-label="AI 分析选中的报错"><Activity size={13} /><span>分析报错</span></button>
-          <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => void copyFromTerminal(terminalRef.current).catch(() => setConnectionNotice("复制失败，请重试。"))} title="复制当前选区" aria-label="复制当前选区"><Copy size={14} /></button>
-        </> : <>
-        <button type="button" onClick={() => applyTerminalFontSize(currentFontSize - 1)} title={`缩小当前终端字号 · ${IS_MACOS ? "⌘-" : "Ctrl+Shift+-"}`} aria-label="缩小当前终端字号"><Minus size={14} /></button>
-        <button type="button" className="terminal-font-size-reset" onClick={() => applyTerminalFontSize(preferences.useSessionTerminalFont ? session.terminal.fontSize || preferences.terminalFontSize : preferences.terminalFontSize)} title={`恢复当前终端字号 · ${IS_MACOS ? "⌘0" : "Ctrl+Shift+0"}`} aria-label="恢复当前终端字号">{currentFontSize}</button>
-        <button type="button" onClick={() => applyTerminalFontSize(currentFontSize + 1)} title={`放大当前终端字号 · ${IS_MACOS ? "⌘+" : "Ctrl+Shift++"}`} aria-label="放大当前终端字号"><Plus size={14} /></button>
-        <button type="button" className="terminal-command-suggestion-toggle" onMouseDown={(event) => event.preventDefault()} onClick={openCommandSuggestions} title={`终端内命令建议 · ${IS_MACOS ? "⌘⇧Space" : preferences.terminalShortcutMode === "remote-first" ? "点击打开，快捷键交给远端" : "Ctrl+Shift+Space"}`} aria-label="终端内命令建议"><Sparkles size={13} /><span>命令建议</span></button>
-        <button type="button" className="terminal-selection-action" aria-label="命令执行记录" aria-expanded={executionsVisible} onClick={() => setExecutionsVisible((value) => !value)}><Activity size={13} /><span>执行记录{executions.length ? ` ${executions.length}` : ""}</span></button>
-        <button type="button" onClick={() => terminalRef.current?.scrollToBottom()} title="滚动到底部" aria-label="滚动到底部"><ChevronDown size={14} /></button>
-        <button type="button" onClick={() => reconnectRef.current?.()} title="重新连接" aria-label="重新连接"><RefreshCw size={14} /></button>
-        </>}
-      </div>
       {executionsVisible && <section className="terminal-execution-popover" aria-label="本标签执行记录">
         <header><strong>本标签执行记录</strong><button type="button" className="icon-button" aria-label="关闭执行记录" onClick={() => setExecutionsVisible(false)}><X size={14} /></button></header>
         <TerminalExecutionList records={executions} connectionId={connectionIdRef.current}
@@ -1452,6 +1485,8 @@ export function TerminalPane({
         <div className="terminal-search">
           <Search size={14} />
           <input
+            ref={searchInputRef}
+            aria-label="查找终端内容"
             value={searchValue}
             onChange={(event) => {
               setSearchValue(event.target.value);
@@ -1464,10 +1499,12 @@ export function TerminalPane({
               }
               if (event.key === "Escape") closeTerminalSearch();
             }}
-            placeholder="查找终端内容（Enter 下一个，Shift+Enter 上一个）"
+            placeholder="查找终端内容"
             autoFocus
           />
           <span className="terminal-search-count">{searchResults ? `${searchResults.index + 1}/${searchResults.count}` : "0/0"}</span>
+          <button type="button" title="区分大小写" aria-label="区分大小写" aria-pressed={searchFlags.caseSensitive} onClick={() => toggleSearchFlag("caseSensitive")}><CaseSensitive size={15} /></button>
+          <button type="button" title="全词匹配" aria-label="全词匹配" aria-pressed={searchFlags.wholeWord} onClick={() => toggleSearchFlag("wholeWord")}><WholeWord size={15} /></button>
           <button onClick={() => runTerminalSearch("previous", searchValue)} title="上一个匹配（Shift+Enter）" aria-label="上一个匹配"><ChevronUp size={14} /></button>
           <button onClick={() => runTerminalSearch("next", searchValue)} title="下一个匹配（Enter）" aria-label="下一个匹配"><ChevronDown size={14} /></button>
           <button onClick={closeTerminalSearch} title="关闭搜索（Esc）" aria-label="关闭搜索"><X size={14} /></button>
@@ -1518,7 +1555,10 @@ export function TerminalPane({
         <ContextMenu
           x={contextMenu.x}
           y={contextMenu.y}
-          items={[
+          align={contextMenu.tools ? "end" : "start"}
+          label={contextMenu.tools ? "终端操作" : undefined}
+          className={contextMenu.tools ? "terminal-tools-menu" : undefined}
+          items={contextMenu.tools ? terminalTools() : [
             {
               label: "复制",
               onClick: () =>
@@ -1545,7 +1585,7 @@ export function TerminalPane({
             { label: "清空屏幕", onClick: clearTerminal },
             { label: "滚到底部", onClick: () => terminalRef.current?.scrollToBottom() },
           ]}
-          onClose={() => setContextMenu(null)}
+          onClose={() => { setContextMenu(null); contextMenu.trigger?.focus({ preventScroll: true }); }}
         />
       )}
     </div>

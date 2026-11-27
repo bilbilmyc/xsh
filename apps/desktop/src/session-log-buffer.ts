@@ -1,6 +1,7 @@
 // Keep terminal logging useful without allowing every open tab to retain an
 // unbounded transcript in addition to xterm's independently bounded scrollback.
 export const DEFAULT_SESSION_LOG_MAX_BYTES = 4 * 1024 * 1024;
+const LOG_BLOCK_BYTES = 4 * 1024;
 
 export const SESSION_LOG_TRUNCATION_MARKER =
   "\n[XSH] Earlier terminal output was truncated to limit in-memory log usage.\n";
@@ -16,6 +17,8 @@ export class BoundedSessionLogBuffer {
   private header = "";
   private headerBytes = 0;
   private chunks: Array<LogChunk | undefined> = [];
+  private fragments: string[] = [];
+  private fragmentBytes = 0;
   private chunkHead = 0;
   private outputBytes = 0;
   private trimmed = false;
@@ -35,27 +38,53 @@ export class BoundedSessionLogBuffer {
     this.header = header;
     this.headerBytes = headerBytes;
     this.chunks = [];
+    this.fragments = [];
+    this.fragmentBytes = 0;
     this.chunkHead = 0;
     this.outputBytes = 0;
     this.trimmed = false;
   }
 
-  /**
-   * `byteLength` lets hot callers (the terminal output path) pass the source
-   * chunk's known UTF-8 length instead of re-walking every code point here.
-   */
-  append(output: string, byteLength = utf8ByteLength(output)): void {
+  append(output: string): void {
     if (!output) return;
-    const bytes = byteLength;
-    if (bytes === 0) return;
-    this.chunks.push({ text: output, bytes });
+    // TextDecoder normally emits complete code points. Other string callers
+    // may split a pair across writes. Rejoin that boundary before accounting
+    // and trimming so the pair costs four bytes and can only be evicted whole.
+    const first = output.charCodeAt(0);
+    if (first >= 0xdc00 && first <= 0xdfff) {
+      const fragment = this.fragments[this.fragments.length - 1];
+      const previous = fragment ?? this.chunks[this.chunks.length - 1]?.text;
+      if (previous && /[\ud800-\udbff]$/.test(previous)) {
+        const previousBytes = utf8ByteLength(previous);
+        if (fragment !== undefined) {
+          this.fragments.pop();
+          this.fragmentBytes -= previousBytes;
+        } else {
+          this.chunks.pop();
+        }
+        this.outputBytes -= previousBytes;
+        output = previous + output;
+      }
+    }
+    const bytes = utf8ByteLength(output);
+    // A busy PTY can deliver individual characters. Seal small writes into
+    // blocks so a 4 MiB log cannot retain millions of chunk objects.
+    if (this.fragmentBytes + bytes > LOG_BLOCK_BYTES) this.sealFragments();
+    if (bytes >= LOG_BLOCK_BYTES) {
+      this.chunks.push({ text: output, bytes });
+    } else {
+      this.fragments.push(output);
+      this.fragmentBytes += bytes;
+    }
     this.outputBytes += bytes;
 
     const untrimmedCapacity = this.maxBytes - this.headerBytes;
     if (!this.trimmed && this.outputBytes <= untrimmedCapacity) return;
 
     this.trimmed = true;
-    this.trimOutputTo(this.maxBytes - this.headerBytes - this.markerBytes);
+    const capacity = this.maxBytes - this.headerBytes - this.markerBytes;
+    if (this.fragmentBytes > capacity) this.sealFragments();
+    this.trimOutputTo(capacity);
   }
 
   toString(): string {
@@ -64,7 +93,7 @@ export class BoundedSessionLogBuffer {
       .filter((chunk): chunk is LogChunk => chunk !== undefined)
       .map((chunk) => chunk.text)
       .join("");
-    return `${this.header}${this.trimmed ? SESSION_LOG_TRUNCATION_MARKER : ""}${output}`;
+    return `${this.header}${this.trimmed ? SESSION_LOG_TRUNCATION_MARKER : ""}${output}${this.fragments.join("")}`;
   }
 
   get byteLength(): number {
@@ -73,6 +102,13 @@ export class BoundedSessionLogBuffer {
 
   get wasTrimmed(): boolean {
     return this.trimmed;
+  }
+
+  private sealFragments(): void {
+    if (this.fragmentBytes === 0) return;
+    this.chunks.push({ text: this.fragments.join(""), bytes: this.fragmentBytes });
+    this.fragments = [];
+    this.fragmentBytes = 0;
   }
 
   private trimOutputTo(capacity: number): void {
@@ -109,6 +145,7 @@ export class BoundedSessionLogBuffer {
 }
 
 function utf8ByteLength(value: string): number {
+  if (!/[^\x00-\x7f]/.test(value)) return value.length;
   let bytes = 0;
   for (let index = 0; index < value.length;) {
     const codeUnit = value.charCodeAt(index);
