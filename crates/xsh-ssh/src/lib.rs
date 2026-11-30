@@ -1,3 +1,4 @@
+pub mod authentication;
 pub mod config;
 mod host_resources;
 pub use host_resources::HostResources;
@@ -10,7 +11,7 @@ use output_flow::{TERMINAL_OUTPUT_CHUNK_BYTES, TerminalOutputFlow};
 use russh::client;
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::{AgentClient, AgentStream};
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, load_secret_key};
+use russh::keys::{HashAlg, PublicKey};
 use russh::{ChannelMsg, Disconnect};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -24,7 +25,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use uuid::Uuid;
 use xsh_domain::{
-    AuthPrompt, ConnectionId, ConnectionState, ForwardKind, ForwardProfile, HostKeyApproval,
+    AuthChallenge, ConnectionId, ConnectionState, ForwardKind, ForwardProfile, HostKeyApproval,
     HostKeyRole, KnownHost, SessionId, TerminalEvent, TerminalProfile,
 };
 use zeroize::Zeroizing;
@@ -32,8 +33,10 @@ use zeroize::Zeroizing;
 #[derive(Debug, Clone)]
 pub enum RuntimeAuthentication {
     Password(Zeroizing<String>),
+    KeyboardInteractive,
     PrivateKey {
         private_key_path: PathBuf,
+        certificate_path: Option<PathBuf>,
         passphrase: Option<Zeroizing<String>>,
     },
     Agent {
@@ -42,14 +45,44 @@ pub enum RuntimeAuthentication {
 }
 
 #[derive(Debug)]
-pub struct ConnectOptions {
-    pub session_id: SessionId,
+pub struct RuntimeJump {
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub proxy_jump: Option<String>,
-    pub proxy_jump_username: Option<String>,
-    pub proxy_jump_authentication: Option<RuntimeAuthentication>,
+    pub authentication: RuntimeAuthentication,
+    pub known_host: Option<KnownHost>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("ProxyJump #{index} {host}:{port}")]
+struct JumpEndpoint {
+    index: usize,
+    host: String,
+    port: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionVersion {
+    pub id: SessionId,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<&xsh_domain::SavedSession> for SessionVersion {
+    fn from(session: &xsh_domain::SavedSession) -> Self {
+        Self {
+            id: session.id,
+            updated_at: session.updated_at,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ConnectOptions {
+    pub session_version: SessionVersion,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub proxy_route: Vec<RuntimeJump>,
     pub authentication: RuntimeAuthentication,
     pub terminal: TerminalProfile,
     pub keepalive_seconds: u64,
@@ -58,7 +91,6 @@ pub struct ConnectOptions {
     pub initial_directory: Option<String>,
     pub startup_command: Option<String>,
     pub known_host: Option<KnownHost>,
-    pub proxy_jump_known_host: Option<KnownHost>,
 }
 
 pub fn validate_host_key_approval(approval: &HostKeyApproval) -> anyhow::Result<KnownHost> {
@@ -172,6 +204,9 @@ pub struct SshAgentKey {
     pub algorithm: String,
     pub comment: String,
     pub certificate: bool,
+    pub principals: Vec<String>,
+    pub valid_before: Option<String>,
+    pub selection_id: String,
 }
 
 type DynamicAgentClient = AgentClient<Box<dyn AgentStream + Send + Unpin>>;
@@ -210,18 +245,31 @@ pub async fn list_agent_keys() -> anyhow::Result<Vec<SshAgentKey>> {
         .request_identities()
         .await
         .context("无法读取 SSH Agent 中的身份")?;
-    Ok(identities
+    identities
         .iter()
         .map(|identity| {
             let key = identity.public_key();
-            SshAgentKey {
+            Ok(SshAgentKey {
                 fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
                 algorithm: key.algorithm().as_str().to_owned(),
                 comment: identity.comment().to_owned(),
                 certificate: matches!(identity, AgentIdentity::Certificate { .. }),
-            }
+                principals: match identity {
+                    AgentIdentity::Certificate { certificate, .. } => {
+                        certificate.valid_principals().to_vec()
+                    }
+                    _ => Vec::new(),
+                },
+                valid_before: match identity {
+                    AgentIdentity::Certificate { certificate, .. } => {
+                        Some(authentication::certificate_time(certificate.valid_before()))
+                    }
+                    _ => None,
+                },
+                selection_id: authentication::identity_id(identity)?,
+            })
         })
-        .collect())
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -239,9 +287,14 @@ pub async fn diagnose_connection(
     host: String,
     port: u16,
     proxy_jump: Option<String>,
+    username: &str,
+    proxy_jump_username: Option<&str>,
 ) -> anyhow::Result<SshDiagnosticReport> {
     let proxy = match proxy_jump.as_deref() {
-        Some(value) => resolve_proxy_jump_async(value).await?,
+        Some(value) => resolve_proxy_jump_async(value, username, proxy_jump_username)
+            .await?
+            .into_iter()
+            .next(),
         None => None,
     };
     let target = diagnose_endpoint(&host, port, proxy.is_none()).await;
@@ -256,8 +309,8 @@ pub async fn diagnose_connection(
     };
     Ok(SshDiagnosticReport {
         target,
+        uses_proxy_jump: proxy_report.is_some(),
         proxy_jump: proxy_report,
-        uses_proxy_jump: proxy_jump.is_some(),
         ready,
     })
 }
@@ -441,19 +494,63 @@ enum SessionCommand {
 
 #[derive(Debug, Default)]
 struct ManagerInner {
-    connections: Mutex<HashMap<ConnectionId, ManagedConnection>>,
+    connections: std::sync::Mutex<HashMap<ConnectionId, ManagedConnection>>,
+}
+
+impl ManagerInner {
+    // All registry operations are short in-memory lookups, inserts or removals.
+    // A synchronous lock also lets cancellation and panic clean up in Drop.
+    fn connections(&self) -> std::sync::MutexGuard<'_, HashMap<ConnectionId, ManagedConnection>> {
+        self.connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 #[derive(Debug, Clone)]
 struct ManagedConnection {
+    transport: Arc<std::sync::OnceLock<std::sync::Weak<AuthenticatedTransport>>>,
     commands: mpsc::Sender<SessionCommand>,
     output_flow: Arc<TerminalOutputFlow>,
 }
 
-/// Removes the connection map entry when the runner task ends — including a
-/// panic, which would otherwise leak the entry forever and skew
-/// `active_connection_count`. `try_lock` keeps `drop` non-blocking and safe
-/// outside a runtime context.
+/// Held by the shell and any SFTP subsystems opened on the same authenticated connection.
+pub struct AuthenticatedTransport {
+    session: Arc<client::Handle<HostKeyHandler>>,
+    hops: Vec<client::Handle<HostKeyHandler>>,
+    session_version: SessionVersion,
+    username: String,
+    host: String,
+    port: u16,
+    fingerprint: String,
+}
+
+impl AuthenticatedTransport {
+    pub async fn open_channel(&self) -> anyhow::Result<russh::Channel<client::Msg>> {
+        Ok(self.session.channel_open_session().await?)
+    }
+}
+
+impl Drop for AuthenticatedTransport {
+    fn drop(&mut self) {
+        let target = self.session.clone();
+        let hops = std::mem::take(&mut self.hops);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = target
+                    .disconnect(Disconnect::ByApplication, "XSH session closed", "en")
+                    .await;
+                for hop in hops.into_iter().rev() {
+                    let _ = hop
+                        .disconnect(Disconnect::ByApplication, "XSH ProxyJump closed", "en")
+                        .await;
+                }
+            });
+        }
+    }
+}
+
+/// Unregisters a session on normal completion, cancellation or panic.
 struct ConnectionEntryGuard {
     inner: Arc<ManagerInner>,
     connection_id: ConnectionId,
@@ -461,9 +558,7 @@ struct ConnectionEntryGuard {
 
 impl Drop for ConnectionEntryGuard {
     fn drop(&mut self) {
-        if let Ok(mut connections) = self.inner.connections.try_lock() {
-            connections.remove(&self.connection_id);
-        }
+        self.inner.connections().remove(&self.connection_id);
     }
 }
 
@@ -477,22 +572,47 @@ impl SshSessionManager {
         Self::default()
     }
 
+    pub async fn authenticated_transport(
+        &self,
+        connection_id: ConnectionId,
+        session_version: SessionVersion,
+        username: &str,
+        host: &str,
+        port: u16,
+        fingerprint: &str,
+    ) -> Option<Arc<AuthenticatedTransport>> {
+        let transport = self
+            .inner
+            .connections()
+            .get(&connection_id)?
+            .transport
+            .get()?
+            .upgrade()?;
+        (transport.session_version == session_version
+            && transport.username == username
+            && transport.host == host
+            && transport.port == port
+            && transport.fingerprint == fingerprint)
+            .then_some(transport)
+    }
+
     pub async fn connect(&self, options: ConnectOptions) -> ConnectionSubscription {
         let connection_id = Uuid::new_v4();
         let (command_tx, command_rx) = mpsc::channel(256);
         let (event_tx, event_rx) = terminal_event_channel();
         let output_flow = Arc::new(TerminalOutputFlow::default());
-        self.inner.connections.lock().await.insert(
+        let transport = Arc::new(std::sync::OnceLock::new());
+        self.inner.connections().insert(
             connection_id,
             ManagedConnection {
+                transport: transport.clone(),
                 commands: command_tx,
                 output_flow: Arc::clone(&output_flow),
             },
         );
 
-        let inner = Arc::clone(&self.inner);
         let entry_guard = ConnectionEntryGuard {
-            inner: Arc::clone(&inner),
+            inner: Arc::clone(&self.inner),
             connection_id,
         };
         tokio::spawn(async move {
@@ -501,6 +621,7 @@ impl SshSessionManager {
                 command_rx,
                 event_tx.clone(),
                 Arc::clone(&output_flow),
+                transport,
             )
             .await
                 && !output_flow.is_closed()
@@ -512,10 +633,10 @@ impl SshSessionManager {
                     .send(TerminalEvent::StateChanged(ConnectionState::Failed))
                     .await;
             }
+            drop(entry_guard);
             let _ = event_tx
                 .send(TerminalEvent::StateChanged(ConnectionState::Disconnected))
                 .await;
-            drop(entry_guard);
         });
 
         ConnectionSubscription {
@@ -686,7 +807,7 @@ impl SshSessionManager {
     }
 
     pub async fn active_connection_count(&self) -> usize {
-        self.inner.connections.lock().await.len()
+        self.inner.connections().len()
     }
 
     /// Every forward control API is the same "oneshot reply + send to the
@@ -723,9 +844,7 @@ impl SshSessionManager {
         connection_id: ConnectionId,
     ) -> Result<ManagedConnection, SshManagerError> {
         self.inner
-            .connections
-            .lock()
-            .await
+            .connections()
             .get(&connection_id)
             .cloned()
             .ok_or(SshManagerError::ConnectionNotFound(connection_id))
@@ -897,183 +1016,50 @@ async fn send_terminal_output(
     true
 }
 
-async fn authenticate_with_password_fallback(
-    session: &mut client::Handle<HostKeyHandler>,
-    username: &str,
-    password: &str,
-    commands: &mut mpsc::Receiver<SessionCommand>,
-    event_tx: &mpsc::Sender<TerminalEvent>,
-) -> anyhow::Result<bool> {
-    let password_result = session
-        .authenticate_password(username.to_owned(), password.to_owned())
-        .await
-        .context("password authentication exchange failed")?;
-    if password_result.success() {
-        return Ok(true);
-    }
-
-    let mut response = session
-        .authenticate_keyboard_interactive_start(username.to_owned(), None)
-        .await
-        .context("keyboard-interactive authentication exchange failed")?;
-
-    for _ in 0..8 {
-        response = match response {
-            client::KeyboardInteractiveAuthResponse::Success => return Ok(true),
-            client::KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
-            client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                let use_saved_password = prompts.len() == 1 && !prompts[0].echo;
-                let responses = if use_saved_password {
-                    vec![password.to_owned()]
-                } else {
-                    let challenge_id = Uuid::new_v4();
-                    event_tx
-                        .send(TerminalEvent::AuthChallenge {
-                            challenge_id,
-                            prompts: prompts
-                                .iter()
-                                .map(|prompt| AuthPrompt {
-                                    prompt: prompt.prompt.clone(),
-                                    echo: prompt.echo,
-                                })
-                                .collect(),
-                        })
-                        .await
-                        .ok();
-                    loop {
-                        match commands.recv().await {
-                            Some(SessionCommand::AuthResponse {
-                                challenge_id: response_id,
-                                responses,
-                            }) if response_id == challenge_id => break responses,
-                            Some(SessionCommand::Disconnect) | None => {
-                                bail!("authentication cancelled by user")
-                            }
-                            Some(_) => continue,
-                        }
-                    }
-                };
-                if responses.len() != prompts.len() {
-                    bail!("authentication response count does not match server prompts")
-                }
-                session
-                    .authenticate_keyboard_interactive_respond(responses)
-                    .await
-                    .context("keyboard-interactive authentication exchange failed")?
-            }
-        };
-    }
-
-    bail!("keyboard-interactive authentication exceeded the prompt limit")
+struct TerminalAuthPrompter<'a> {
+    commands: &'a mut mpsc::Receiver<SessionCommand>,
+    events: &'a mpsc::Sender<TerminalEvent>,
 }
 
-pub async fn authenticate_with_agent<H>(
-    session: &mut client::Handle<H>,
-    username: &str,
-    identity_fingerprint: Option<&str>,
-) -> anyhow::Result<bool>
-where
-    H: client::Handler,
-{
-    let mut agent = connect_agent().await?;
-    let identities = agent
-        .request_identities()
-        .await
-        .context("无法读取 SSH Agent 身份列表")?;
-    if identities.is_empty() {
-        bail!("SSH Agent 中没有可用的密钥");
-    }
-    let mut candidates = Vec::new();
-    for identity in identities {
-        let key = identity.public_key().into_owned();
-        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-        if identity_fingerprint.is_none_or(|wanted| wanted == fingerprint) {
-            candidates.push((key, fingerprint));
-        }
-    }
-    if candidates.is_empty() {
-        bail!("SSH Agent 中找不到指定指纹的密钥");
-    }
-    let hash_algorithm = session
-        .best_supported_rsa_hash()
-        .await
-        .context("failed to negotiate RSA signature algorithm")?
-        .flatten();
-    for (key, _fingerprint) in candidates {
-        let result = session
-            .authenticate_publickey_with(username.to_owned(), key, hash_algorithm, &mut agent)
+impl authentication::AuthPrompter for TerminalAuthPrompter<'_> {
+    async fn respond(&mut self, challenge: AuthChallenge) -> anyhow::Result<Vec<String>> {
+        let id = challenge.challenge_id;
+        self.events
+            .send(TerminalEvent::AuthChallenge(challenge))
             .await
-            .context("SSH Agent 签名认证失败")?;
-        if result.success() {
-            return Ok(true);
+            .map_err(|_| anyhow!("认证窗口已关闭"))?;
+        loop {
+            match self.commands.recv().await {
+                Some(SessionCommand::AuthResponse {
+                    challenge_id,
+                    responses,
+                }) if challenge_id == id => return Ok(responses),
+                Some(SessionCommand::Disconnect) | None => bail!("认证已取消"),
+                _ => {}
+            }
         }
     }
-    Ok(false)
 }
 
 async fn authenticate_session(
     session: &mut client::Handle<HostKeyHandler>,
     username: &str,
+    host: &str,
     authentication: RuntimeAuthentication,
     commands: &mut mpsc::Receiver<SessionCommand>,
     event_tx: &mpsc::Sender<TerminalEvent>,
-) -> anyhow::Result<&'static str> {
-    let (authentication_succeeded, authentication_method) = match authentication {
-        RuntimeAuthentication::Password(password) => (
-            authenticate_with_password_fallback(
-                session,
-                username,
-                password.as_str(),
-                commands,
-                event_tx,
-            )
-            .await?,
-            "password or keyboard-interactive",
-        ),
-        RuntimeAuthentication::PrivateKey {
-            private_key_path,
-            passphrase,
-        } => {
-            // Decrypting an encrypted OpenSSH key runs the bcrypt KDF, which
-            // can block for hundreds of milliseconds; keep it off the async
-            // worker.
-            let key = tokio::task::spawn_blocking(move || {
-                load_secret_key(
-                    &private_key_path,
-                    passphrase.as_ref().map(|value| value.as_str()),
-                )
-            })
-            .await
-            .context("私钥解密任务失败")?
-            .context("无法读取或解密 OpenSSH 私钥")?;
-            let hash_algorithm = session
-                .best_supported_rsa_hash()
-                .await
-                .context("failed to negotiate RSA signature algorithm")?
-                .flatten();
-            (
-                session
-                    .authenticate_publickey(
-                        username.to_owned(),
-                        PrivateKeyWithHashAlg::new(Arc::new(key), hash_algorithm),
-                    )
-                    .await
-                    .context("public-key authentication failed")?
-                    .success(),
-                "public-key",
-            )
-        }
-        RuntimeAuthentication::Agent {
-            identity_fingerprint,
-        } => (
-            authenticate_with_agent(session, username, identity_fingerprint.as_deref()).await?,
-            "ssh-agent",
-        ),
-    };
-    if !authentication_succeeded {
-        bail!("SSH server rejected the configured {authentication_method} authentication method");
-    }
-    Ok(authentication_method)
+) -> anyhow::Result<()> {
+    authentication::authenticate(
+        session,
+        username,
+        host,
+        authentication,
+        &mut TerminalAuthPrompter {
+            commands,
+            events: event_tx,
+        },
+    )
+    .await
 }
 
 async fn run_terminal_connection(
@@ -1081,17 +1067,14 @@ async fn run_terminal_connection(
     mut commands: mpsc::Receiver<SessionCommand>,
     event_tx: mpsc::Sender<TerminalEvent>,
     output_flow: Arc<TerminalOutputFlow>,
+    published: Arc<std::sync::OnceLock<std::sync::Weak<AuthenticatedTransport>>>,
 ) -> anyhow::Result<()> {
     event_tx
         .send(TerminalEvent::StateChanged(ConnectionState::Connecting))
         .await
         .ok();
 
-    let proxy_target = match options.proxy_jump.as_deref() {
-        Some(value) => resolve_proxy_jump_async(value).await?,
-        None => None,
-    };
-    let mut proxy_session: Option<client::Handle<HostKeyHandler>> = None;
+    let mut proxy_sessions = Vec::new();
     let remote_forwards = Arc::new(Mutex::new(HashMap::new()));
     let forward_slots = Arc::new(tokio::sync::Semaphore::new(MAX_FORWARDED_CONNECTIONS));
     let target_handler = HostKeyHandler {
@@ -1105,61 +1088,52 @@ async fn run_terminal_connection(
         forward_slots: Arc::clone(&forward_slots),
     };
 
-    let mut session = if let Some(proxy) = proxy_target {
-        let proxy_handler = HostKeyHandler {
+    let config = Arc::new(client_config(options.keepalive_seconds));
+    for (index, hop) in options.proxy_route.into_iter().enumerate() {
+        let handler = HostKeyHandler {
             role: HostKeyRole::ProxyJump,
-            host: proxy.host.clone(),
-            port: proxy.port,
-            known_host: options.proxy_jump_known_host.clone(),
+            host: hop.host.clone(),
+            port: hop.port,
+            known_host: hop.known_host,
             event_tx: event_tx.clone(),
             output_flow: Arc::clone(&output_flow),
-            remote_forwards: Arc::clone(&remote_forwards),
+            remote_forwards: Arc::new(Mutex::new(HashMap::new())),
             forward_slots: Arc::clone(&forward_slots),
         };
-        let mut jump_session = connect_jump_session(
-            Arc::new(client_config(options.keepalive_seconds)),
-            &proxy,
-            proxy_handler,
+        let endpoint = || JumpEndpoint {
+            index: index + 1,
+            host: hop.host.clone(),
+            port: hop.port,
+        };
+        let mut jump = connect_route_endpoint(
+            Arc::clone(&config),
+            proxy_sessions.last_mut(),
+            &hop.host,
+            hop.port,
+            handler,
         )
-        .await?;
-        let proxy_username = options
-            .proxy_jump_username
-            .as_deref()
-            .or(proxy.username.as_deref())
-            .unwrap_or(&options.username)
-            .to_owned();
-        let proxy_authentication = options
-            .proxy_jump_authentication
-            .clone()
-            .unwrap_or_else(|| options.authentication.clone());
+        .await
+        .with_context(endpoint)?;
         authenticate_session(
-            &mut jump_session,
-            &proxy_username,
-            proxy_authentication,
+            &mut jump,
+            &hop.username,
+            &hop.host,
+            hop.authentication,
             &mut commands,
             &event_tx,
         )
         .await
-        .context("ProxyJump authentication failed")?;
-        let target_session = connect_target_via_jump(
-            Arc::new(client_config(options.keepalive_seconds)),
-            &mut jump_session,
-            &options.host,
-            options.port,
-            target_handler,
-        )
-        .await?;
-        proxy_session = Some(jump_session);
-        target_session
-    } else {
-        client::connect(
-            Arc::new(client_config(options.keepalive_seconds)),
-            (options.host.as_str(), options.port),
-            target_handler,
-        )
-        .await
-        .with_context(|| format!("failed to connect to {}:{}", options.host, options.port))?
-    };
+        .with_context(endpoint)?;
+        proxy_sessions.push(jump);
+    }
+    let mut session = connect_route_endpoint(
+        config,
+        proxy_sessions.last_mut(),
+        &options.host,
+        options.port,
+        target_handler,
+    )
+    .await?;
 
     event_tx
         .send(TerminalEvent::StateChanged(ConnectionState::Authenticating))
@@ -1168,6 +1142,7 @@ async fn run_terminal_connection(
     authenticate_session(
         &mut session,
         &options.username,
+        &options.host,
         options.authentication,
         &mut commands,
         &event_tx,
@@ -1190,41 +1165,67 @@ async fn run_terminal_connection(
         )
         .await
         .context("failed to request remote PTY")?;
-    channel
-        .request_shell(true)
-        .await
-        .context("failed to request remote shell")?;
+    if let Some(name) = options.terminal.tmux_session.as_deref() {
+        options
+            .terminal
+            .validate_tmux_session()
+            .map_err(anyhow::Error::msg)?;
+        let command = tmux_start_command(
+            name,
+            options.initial_directory.as_deref(),
+            options.startup_command.as_deref(),
+        );
+        channel
+            .exec(true, command)
+            .await
+            .context("failed to start remote tmux session")?;
+    } else {
+        channel
+            .request_shell(true)
+            .await
+            .context("failed to request remote shell")?;
 
-    if let Some(initial_directory) = options.initial_directory.as_deref() {
-        let initial_directory = initial_directory.trim();
-        if !initial_directory.is_empty() {
-            let command = format!("cd {}\r", shell_quote(initial_directory));
-            channel
-                .data_bytes(command.into_bytes())
-                .await
-                .context("failed to set initial remote directory")?;
+        if let Some(initial_directory) = options.initial_directory.as_deref() {
+            let initial_directory = initial_directory.trim();
+            if !initial_directory.is_empty() {
+                let command = format!("cd {}\r", shell_quote(initial_directory));
+                channel
+                    .data_bytes(command.into_bytes())
+                    .await
+                    .context("failed to set initial remote directory")?;
+            }
+        }
+
+        if let Some(startup_command) = options.startup_command.as_deref() {
+            let startup_command = normalize_startup_command(startup_command);
+            if !startup_command.is_empty() {
+                channel
+                    .data_bytes(startup_command.into_bytes())
+                    .await
+                    .context("failed to send session startup command")?;
+            }
         }
     }
 
-    if let Some(startup_command) = options.startup_command.as_deref() {
-        let startup_command = normalize_startup_command(startup_command);
-        if !startup_command.is_empty() {
-            channel
-                .data_bytes(startup_command.into_bytes())
-                .await
-                .context("failed to send session startup command")?;
-        }
-    }
-
+    let session = Arc::new(session);
+    let transport = Arc::new(AuthenticatedTransport {
+        session: session.clone(),
+        hops: proxy_sessions,
+        session_version: options.session_version,
+        host: options.host,
+        port: options.port,
+        username: options.username,
+        fingerprint: options
+            .known_host
+            .map(|key| key.fingerprint)
+            .unwrap_or_default(),
+    });
+    let _ = published.set(Arc::downgrade(&transport));
     event_tx
         .send(TerminalEvent::StateChanged(ConnectionState::Connected))
         .await
         .ok();
 
-    // `client::Handle` methods take `&self`, so sharing it behind a plain Arc
-    // keeps concurrent channel opens (forwarding, SOCKS5) parallel instead of
-    // serializing them behind a lock held across network round trips.
-    let session = Arc::new(session);
     let (accepted_tx, mut accepted_rx) = mpsc::channel::<ForwardAccepted>(128);
     let mut local_forwards: HashMap<Uuid, ForwardRuntime> = HashMap::new();
     let mut sample_tasks = tokio::task::JoinSet::new();
@@ -1555,16 +1556,6 @@ async fn run_terminal_connection(
             .await;
     }
 
-    session
-        .disconnect(Disconnect::ByApplication, "XSH session closed", "en")
-        .await
-        .ok();
-    if let Some(proxy_session) = proxy_session {
-        proxy_session
-            .disconnect(Disconnect::ByApplication, "XSH ProxyJump closed", "en")
-            .await
-            .ok();
-    }
     Ok(())
 }
 
@@ -1854,25 +1845,25 @@ fn client_config(keepalive_seconds: u64) -> client::Config {
     }
 }
 
-/// Connects the ProxyJump host itself. Shared by the terminal and SFTP paths
-/// so jump dialing (error contexts included) cannot drift between crates;
-/// authentication of the jump host stays with the caller.
-pub async fn connect_jump_session<J>(
+/// The first SSH transport uses TCP. Every later endpoint is reached only
+/// through the authenticated preceding hop, including its host-key exchange.
+pub async fn connect_route_endpoint<H>(
     config: Arc<client::Config>,
-    proxy: &config::ProxyJumpTarget,
-    handler: J,
-) -> anyhow::Result<client::Handle<J>>
+    previous: Option<&mut client::Handle<H>>,
+    host: &str,
+    port: u16,
+    handler: H,
+) -> anyhow::Result<client::Handle<H>>
 where
-    J: client::Handler<Error = anyhow::Error> + Send + 'static,
+    H: client::Handler<Error = anyhow::Error> + Send + 'static,
 {
-    client::connect(config, (proxy.host.as_str(), proxy.port), handler)
-        .await
-        .with_context(|| {
-            format!(
-                "failed to connect to ProxyJump {}:{}",
-                proxy.host, proxy.port
-            )
-        })
+    if let Some(jump) = previous {
+        connect_target_via_jump(config, jump, host, port, handler).await
+    } else {
+        client::connect(config, (host, port), handler)
+            .await
+            .with_context(|| format!("failed to connect to {host}:{port}"))
+    }
 }
 
 /// Tunnels the target SSH transport to the caller-supplied handler over a
@@ -1899,6 +1890,20 @@ where
         .with_context(|| {
             format!("failed to connect to {target_host}:{target_port} through ProxyJump")
         })
+}
+
+fn tmux_start_command(name: &str, directory: Option<&str>, startup: Option<&str>) -> String {
+    let startup = startup
+        .filter(|s| !s.trim().is_empty())
+        .map(normalize_startup_command)
+        .unwrap_or_default();
+    format!(
+        "sh -c {} xsh-tmux {} {} {}",
+        shell_quote(include_str!("tmux-session.sh")),
+        shell_quote(name),
+        shell_quote(directory.unwrap_or_default().trim()),
+        shell_quote(&startup),
+    )
 }
 
 fn normalize_startup_command(value: &str) -> String {
@@ -2101,8 +2106,11 @@ fn humanize_ssh_error(error: &anyhow::Error) -> String {
         SshErrorCategory::Unknown => classify_io_error(error).unwrap_or(SshErrorCategory::Unknown),
         category => category,
     };
+    let endpoint = error
+        .downcast_ref::<JumpEndpoint>()
+        .map_or_else(String::new, |hop| format!("{hop} · "));
     format!(
-        "{}（{}）：{}。",
+        "{endpoint}{}（{}）：{}。",
         category.title(),
         category.code(),
         category.suggestion()
@@ -2402,6 +2410,42 @@ mod tests {
             manager.acknowledge_output(id, 1).await,
             Err(SshManagerError::ConnectionNotFound(value)) if value == id
         ));
+    }
+
+    #[test]
+    fn dropping_a_connection_under_registry_contention_removes_it() {
+        let inner = Arc::new(ManagerInner::default());
+        let id = Uuid::new_v4();
+        let guard = ConnectionEntryGuard {
+            inner: inner.clone(),
+            connection_id: id,
+        };
+        let (commands, _reader) = mpsc::channel(1);
+        let mut registry = inner.connections();
+        registry.insert(
+            id,
+            ManagedConnection {
+                commands,
+                output_flow: Arc::default(),
+                transport: Arc::default(),
+            },
+        );
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let cleanup = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            drop(guard);
+            finished_tx.send(()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert_eq!(
+            finished_rx.recv_timeout(Duration::from_millis(25)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+        drop(registry);
+        cleanup.join().unwrap();
+        assert!(!inner.connections().contains_key(&id));
     }
 
     #[tokio::test]

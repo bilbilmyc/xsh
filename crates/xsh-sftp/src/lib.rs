@@ -6,7 +6,7 @@ mod protocol_test;
 use anyhow::{Context, bail};
 use futures::future::join_all;
 use russh::client;
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, load_secret_key};
+use russh::keys::{HashAlg, PublicKey};
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::fs::File as RemoteFile;
 use russh_sftp::client::{Config as SftpSessionConfig, SftpSession};
@@ -28,7 +28,7 @@ use xsh_domain::{
     TransferRuntimeSummary, TransferStatus, TransferWaitingReason,
 };
 use xsh_ssh::RuntimeAuthentication;
-use xsh_ssh::config::resolve_proxy_jump_async;
+use xsh_ssh::RuntimeJump;
 
 #[derive(Debug)]
 pub struct SftpConnectOptions {
@@ -36,12 +36,9 @@ pub struct SftpConnectOptions {
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub proxy_jump: Option<String>,
-    pub proxy_jump_username: Option<String>,
-    pub proxy_jump_authentication: Option<RuntimeAuthentication>,
+    pub proxy_route: Vec<RuntimeJump>,
     pub authentication: RuntimeAuthentication,
     pub known_host: Option<KnownHost>,
-    pub proxy_jump_known_host: Option<KnownHost>,
 }
 
 #[derive(Debug)]
@@ -1473,105 +1470,22 @@ async fn sftp_connect_error(
     }
 }
 
-async fn authenticate_password_fallback(
-    session: &mut client::Handle<SftpHostKeyHandler>,
-    username: &str,
-    password: &str,
-) -> anyhow::Result<bool> {
-    let password_result = session
-        .authenticate_password(username.to_owned(), password.to_owned())
-        .await
-        .context("SFTP password authentication exchange failed")?;
-    if password_result.success() {
-        return Ok(true);
-    }
-
-    let mut response = session
-        .authenticate_keyboard_interactive_start(username.to_owned(), None)
-        .await
-        .context("SFTP keyboard-interactive authentication exchange failed")?;
-
-    for _ in 0..8 {
-        response = match response {
-            client::KeyboardInteractiveAuthResponse::Success => return Ok(true),
-            client::KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
-            client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                let responses = prompts
-                    .into_iter()
-                    .map(|prompt| {
-                        if prompt.echo {
-                            String::new()
-                        } else {
-                            password.to_owned()
-                        }
-                    })
-                    .collect();
-                session
-                    .authenticate_keyboard_interactive_respond(responses)
-                    .await
-                    .context("SFTP keyboard-interactive authentication exchange failed")?
-            }
-        };
-    }
-
-    bail!("SFTP keyboard-interactive authentication exceeded the prompt limit")
-}
-
-async fn authenticate_sftp_session(
-    session: &mut client::Handle<SftpHostKeyHandler>,
-    username: &str,
-    authentication: RuntimeAuthentication,
-) -> anyhow::Result<bool> {
-    match authentication {
-        RuntimeAuthentication::Password(password) => {
-            authenticate_password_fallback(session, username, password.as_str()).await
-        }
-        RuntimeAuthentication::PrivateKey {
-            private_key_path,
-            passphrase,
-        } => {
-            // Decrypting an encrypted OpenSSH key runs the bcrypt KDF, which
-            // can block for hundreds of milliseconds; keep it off the async
-            // worker.
-            let key = tokio::task::spawn_blocking(move || {
-                load_secret_key(
-                    &private_key_path,
-                    passphrase.as_ref().map(|value| value.as_str()),
-                )
-            })
-            .await
-            .context("私钥解密任务失败")?
-            .context("无法读取或解密 OpenSSH 私钥")?;
-            let hash_algorithm = session
-                .best_supported_rsa_hash()
-                .await
-                .context("failed to negotiate RSA signature algorithm")?
-                .flatten();
-            Ok(session
-                .authenticate_publickey(
-                    username.to_owned(),
-                    PrivateKeyWithHashAlg::new(Arc::new(key), hash_algorithm),
-                )
-                .await
-                .context("SFTP public-key authentication failed")?
-                .success())
-        }
-        RuntimeAuthentication::Agent {
-            identity_fingerprint,
-        } => {
-            xsh_ssh::authenticate_with_agent(session, username, identity_fingerprint.as_deref())
-                .await
-        }
-    }
-}
-
 struct ActiveSftpConnection {
     session_id: Option<Uuid>,
     sftp: Arc<SftpSession>,
     download_source_identity: String,
     scheduler_host_key: String,
-    _ssh: client::Handle<SftpHostKeyHandler>,
-    _proxy_ssh: Option<client::Handle<SftpHostKeyHandler>>,
+    _transport: SftpTransport,
+}
+
+enum SftpTransport {
+    Independent {
+        _target: client::Handle<SftpHostKeyHandler>,
+        _hops: Vec<client::Handle<SftpHostKeyHandler>>,
+    },
+    Shared {
+        _connection: Arc<xsh_ssh::AuthenticatedTransport>,
+    },
 }
 
 #[derive(Default)]
@@ -1619,14 +1533,9 @@ impl SftpManager {
     pub async fn connect(
         &self,
         options: SftpConnectOptions,
+        prompts: &mut impl xsh_ssh::authentication::AuthPrompter,
     ) -> Result<SftpConnectResult, SftpManagerError> {
         let target_host_key_failure = Arc::new(Mutex::new(None));
-        let proxy_target = match options.proxy_jump.as_deref() {
-            Some(value) => resolve_proxy_jump_async(value)
-                .await
-                .map_err(SftpManagerError::Operation)?,
-            None => None,
-        };
         let target_handler = SftpHostKeyHandler {
             role: HostKeyRole::Target,
             host: options.host.clone(),
@@ -1634,111 +1543,136 @@ impl SftpManager {
             known_host: options.known_host.clone(),
             failure: Arc::clone(&target_host_key_failure),
         };
-        let mut proxy_ssh = None;
-        let mut ssh = if let Some(proxy) = proxy_target {
-            let proxy_host_key_failure = Arc::new(Mutex::new(None));
-            let proxy_handler = SftpHostKeyHandler {
+        let config = Arc::new(sftp_client_config());
+        let mut proxy_ssh = Vec::new();
+        for (index, hop) in options.proxy_route.into_iter().enumerate() {
+            let failure = Arc::new(Mutex::new(None));
+            let handler = SftpHostKeyHandler {
                 role: HostKeyRole::ProxyJump,
-                host: proxy.host.clone(),
-                port: proxy.port,
-                known_host: options.proxy_jump_known_host.clone(),
-                failure: Arc::clone(&proxy_host_key_failure),
+                host: hop.host.clone(),
+                port: hop.port,
+                known_host: hop.known_host,
+                failure: Arc::clone(&failure),
             };
-            let jump_result = xsh_ssh::connect_jump_session(
-                Arc::new(sftp_client_config()),
-                &proxy,
-                proxy_handler,
+            let label = format!(
+                "SFTP ProxyJump #{} {}@{}:{}",
+                index + 1,
+                hop.username,
+                hop.host,
+                hop.port
+            );
+            let mut jump = match xsh_ssh::connect_route_endpoint(
+                Arc::clone(&config),
+                proxy_ssh.last_mut(),
+                &hop.host,
+                hop.port,
+                handler,
             )
-            .await;
-            let mut jump = match jump_result {
-                Ok(jump) => jump,
-                Err(error) => {
-                    return Err(sftp_connect_error(
-                        error,
-                        &proxy_host_key_failure,
-                        format!(
-                            "failed to connect to SFTP ProxyJump {}:{}",
-                            proxy.host, proxy.port
-                        ),
-                    )
-                    .await);
+            .await
+            {
+                Ok(session) => session,
+                Err(e) => {
+                    return Err(
+                        sftp_connect_error(e, &failure, format!("connecting to {label}")).await,
+                    );
                 }
             };
-            let proxy_username = options
-                .proxy_jump_username
-                .as_deref()
-                .or(proxy.username.as_deref())
-                .unwrap_or(&options.username)
-                .to_owned();
-            let proxy_authentication = options
-                .proxy_jump_authentication
-                .clone()
-                .unwrap_or_else(|| options.authentication.clone());
-            let authenticated =
-                authenticate_sftp_session(&mut jump, &proxy_username, proxy_authentication)
-                    .await
-                    .context("SFTP ProxyJump authentication failed")?;
-            if !authenticated {
-                return Err(SftpManagerError::Operation(anyhow::anyhow!(
-                    "the SFTP ProxyJump server rejected authentication"
-                )));
-            }
-            let target_result = xsh_ssh::connect_target_via_jump(
-                Arc::new(sftp_client_config()),
+            xsh_ssh::authentication::authenticate(
                 &mut jump,
-                &options.host,
-                options.port,
-                target_handler,
+                &hop.username,
+                &hop.host,
+                hop.authentication,
+                prompts,
             )
-            .await;
-            let target = match target_result {
-                Ok(connection) => connection,
-                Err(error) => {
-                    return Err(sftp_connect_error(
-                        error,
-                        &target_host_key_failure,
-                        format!(
-                            "failed to connect to SFTP target {}:{} through ProxyJump",
-                            options.host, options.port
-                        ),
-                    )
-                    .await);
-                }
-            };
-            proxy_ssh = Some(jump);
-            target
-        } else {
-            let target_result = client::connect(
-                Arc::new(sftp_client_config()),
-                (options.host.as_str(), options.port),
-                target_handler,
-            )
-            .await;
-            match target_result {
-                Ok(connection) => connection,
-                Err(error) => {
-                    return Err(sftp_connect_error(
-                        error,
-                        &target_host_key_failure,
-                        format!("failed to connect to {}:{}", options.host, options.port),
-                    )
-                    .await);
-                }
+            .await
+            .with_context(|| format!("{label} authentication failed"))?;
+            proxy_ssh.push(jump);
+        }
+        let mut ssh = match xsh_ssh::connect_route_endpoint(
+            config,
+            proxy_ssh.last_mut(),
+            &options.host,
+            options.port,
+            target_handler,
+        )
+        .await
+        {
+            Ok(session) => session,
+            Err(e) => {
+                return Err(sftp_connect_error(
+                    e,
+                    &target_host_key_failure,
+                    format!(
+                        "connecting to SFTP target {}:{}",
+                        options.host, options.port
+                    ),
+                )
+                .await);
             }
         };
 
-        let authenticated =
-            authenticate_sftp_session(&mut ssh, &options.username, options.authentication).await?;
-        if !authenticated {
-            return Err(SftpManagerError::Operation(anyhow::anyhow!(
-                "the server rejected SFTP authentication"
-            )));
-        }
+        xsh_ssh::authentication::authenticate(
+            &mut ssh,
+            &options.username,
+            &options.host,
+            options.authentication,
+            prompts,
+        )
+        .await?;
 
         let channel = ssh
             .channel_open_session()
             .await
             .context("failed to open SFTP channel")?;
+        self.initialize_channel(
+            channel,
+            options.session_id,
+            &options.host,
+            options.port,
+            options
+                .known_host
+                .as_ref()
+                .map(|k| k.fingerprint.as_str())
+                .unwrap_or("unverified"),
+            SftpTransport::Independent {
+                _target: ssh,
+                _hops: proxy_ssh,
+            },
+        )
+        .await
+    }
+
+    pub async fn connect_shared(
+        &self,
+        session_id: Uuid,
+        host: &str,
+        port: u16,
+        fingerprint: &str,
+        transport: Arc<xsh_ssh::AuthenticatedTransport>,
+    ) -> Result<SftpConnectResult, SftpManagerError> {
+        let channel = transport.open_channel().await?;
+        self.initialize_channel(
+            channel,
+            Some(session_id),
+            host,
+            port,
+            fingerprint,
+            SftpTransport::Shared {
+                _connection: transport,
+            },
+        )
+        .await
+    }
+
+    async fn initialize_channel(
+        &self,
+        channel: russh::Channel<client::Msg>,
+        session_id: Option<Uuid>,
+        host: &str,
+        port: u16,
+        fingerprint: &str,
+        transport: SftpTransport,
+    ) -> Result<SftpConnectResult, SftpManagerError> {
         channel
             .request_subsystem(true, "sftp")
             .await
@@ -1747,25 +1681,17 @@ impl SftpManager {
             .await
             .context("failed to initialize the SFTP protocol")?;
         sftp.set_timeout(30);
-
-        let target_fingerprint = options
-            .known_host
-            .as_ref()
-            .map(|known_host| known_host.fingerprint.as_str())
-            .unwrap_or("unverified");
-        let download_source_identity =
-            format!("{}:{}:{target_fingerprint}", options.host, options.port);
-        let scheduler_host_key = format!("{}:{}", options.host.to_ascii_lowercase(), options.port);
+        let download_source_identity = format!("{host}:{port}:{fingerprint}");
+        let scheduler_host_key = format!("{}:{port}", host.to_ascii_lowercase());
         let connection_id = Uuid::new_v4();
         self.inner.connections.lock().await.insert(
             connection_id,
             ActiveSftpConnection {
-                session_id: options.session_id,
+                session_id,
                 sftp: Arc::new(sftp),
                 download_source_identity,
                 scheduler_host_key,
-                _ssh: ssh,
-                _proxy_ssh: proxy_ssh,
+                _transport: transport,
             },
         );
         Ok(SftpConnectResult { connection_id })

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Check, ClipboardCopy, Command, Play, Square, X } from "lucide-react";
 import { containsSensitiveCommand, SENSITIVE_COMMAND_ERROR } from "../sensitive-command";
 import { confirmDialog } from "./DialogHost";
+import { executionStatus, type TerminalExecution } from "../terminal-execution";
 
 export interface BatchCommandTarget {
   tabId: string;
@@ -14,7 +15,19 @@ export interface BatchCommandRun {
   id: string;
   command: string;
   startedAt: number;
-  results: Record<string, { status: "pending" | "sent" | "failed"; error?: string }>;
+  results: Record<string, {
+    target: BatchCommandTarget;
+    status: "pending" | "sent" | "failed";
+    error?: string;
+    execution?: TerminalExecution;
+  }>;
+}
+
+function resultText(result: BatchCommandRun["results"][string], connected: boolean) {
+  if (result.status === "failed") return result.error ?? "发送失败";
+  if (result.execution && result.execution.status !== "sent") return executionStatus(result.execution);
+  if (!connected) return "已断开，结果未知";
+  return result.status === "pending" ? "等待发送" : "已发送，等待远端结果";
 }
 
 interface BatchCommandModalProps {
@@ -42,9 +55,12 @@ export function BatchCommandModal({ targets, run, onExecute, onClose, onToast }:
     () => targets.filter((target) => target.connected && selectedTabIds.has(target.tabId)),
     [selectedTabIds, targets],
   );
-  const runResults = run
-    ? targets.filter((target) => Object.prototype.hasOwnProperty.call(run.results, target.tabId)).map((target) => ({ target, result: run.results[target.tabId] }))
-    : [];
+  const runResults = Object.values(run?.results ?? {}).map(result => ({
+    result, target: result.target,
+    connected: targets.some(target => target.tabId === result.target.tabId && target.connected),
+  }));
+  const retryable = runResults.filter(({ result, connected }) => connected &&
+    (result.status === "failed" || (result.execution?.status === "finished" && (result.execution.exitCode ?? 0) !== 0)));
   const sent = runResults.filter(({ result }) => result?.status === "sent").length;
   const failed = runResults.filter(({ result }) => result?.status === "failed").length;
   const pending = runResults.filter(({ result }) => result?.status === "pending").length;
@@ -88,10 +104,7 @@ export function BatchCommandModal({ targets, run, onExecute, onClose, onToast }:
     const lines = [
       `XSH 批量命令 · ${new Date(run.startedAt).toLocaleString()}`,
       `命令：${run.command}`,
-      ...runResults.map(({ target, result }) => {
-        const label = result?.status === "sent" ? "已发送" : result?.status === "failed" ? `失败：${result.error ?? "未知错误"}` : "等待发送";
-        return `${target.name} (${target.address})：${label}`;
-      }),
+      ...runResults.map(({ target, result, connected }) => `${target.name} (${target.address})：${resultText(result, connected)}`),
     ];
     try {
       await navigator.clipboard.writeText(lines.join("\n"));
@@ -107,7 +120,7 @@ export function BatchCommandModal({ targets, run, onExecute, onClose, onToast }:
         <header className="modal-header">
           <div className="modal-title-wrap">
             <span className="modal-icon"><Command size={18} /></span>
-            <div><h2>批量命令</h2><p>显式选择会话；仅汇总本地投递结果，不推断远端命令是否执行成功。</p></div>
+            <div><h2>批量命令</h2><p>选择目标会话。启用 Shell 集成后可查看远端退出码和对应输出。</p></div>
           </div>
           <button className="icon-button" onClick={onClose} aria-label="关闭批量命令"><X size={18} /></button>
         </header>
@@ -134,17 +147,23 @@ export function BatchCommandModal({ targets, run, onExecute, onClose, onToast }:
             <label className="field"><span>命令</span><textarea value={command} onChange={(event) => setCommand(event.target.value)} placeholder="例如：uname -a" rows={5} spellCheck={false} /></label>
             <button type="button" className="primary-button batch-command-send" onClick={() => void submit()} disabled={selectedConnectedTargets.length === 0}><Play size={15} />发送到 {selectedConnectedTargets.length} 个会话</button>
             <div className="batch-command-run" aria-live="polite">
-              <div className="batch-command-section-heading"><span>投递结果</span>{run && <small><Check size={12} /> {sent} 已发送 · {failed} 失败 · {pending} 等待</small>}</div>
+              <div className="batch-command-section-heading"><span>执行结果</span>{run && <small><Check size={12} /> {sent} 已发送 · {failed} 投递失败 · {pending} 等待</small>}</div>
               {run ? <>
                 <pre>{run.command}</pre>
                 <div className="batch-command-results">
-                  {runResults.map(({ target, result }) => (
-                    <div className={`batch-command-result ${result?.status ?? "pending"}`} key={target.tabId}>
-                      <span>{target.name}</span><small>{result?.status === "sent" ? "已发送" : result?.status === "failed" ? result.error ?? "发送失败" : "等待发送"}</small>
+                  {runResults.map(({ target, result, connected }) => (
+                    <div className={`batch-command-result ${result.status}`} key={target.tabId}
+                      data-exit={result.execution?.exitCode ?? undefined}>
+                      <span>{target.name}</span><small>{resultText(result, connected)}</small>
+                      {result.execution?.output && <details><summary>查看输出{result.execution.truncated ? "（已截短）" : ""}</summary><pre>{result.execution.output}</pre></details>}
                     </div>
                   ))}
                 </div>
                 <button type="button" className="secondary-button" onClick={() => void copySummary()}><ClipboardCopy size={14} />复制结果</button>
+                {retryable.length > 0 && <button type="button" className="secondary-button" onClick={() => {
+                  setCommand(run.command);
+                  setSelectedTabIds(new Set(retryable.map(({ target }) => target.tabId)));
+                }}>选中失败会话（{retryable.length}）</button>}
               </> : <div className="batch-command-empty"><Command size={18} />发送后会在这里按会话显示本地投递状态。</div>}
             </div>
           </section>

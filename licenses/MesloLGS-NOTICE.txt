@@ -1,0 +1,20 @@
+Meslo LG S 1.2.1
+
+XSH includes the unmodified Regular, Italic, Bold and Bold Italic TrueType
+files from the standard small line-gap family in this release archive.
+https://github.com/andreberg/Meslo-Font/blob/09a431d546d211130352c28eb0466e5d7d5aeaf0/dist/v1.2.1/Meslo%20LG%20v1.2.1.zip
+Archive Git blob 9217611d3bfd20fdfa0a32da40dd39b11463b0d5.
+
+Copyright 2009, 2010, 2013 André Berg.
+Licensed under the Apache License, Version 2.0. The full license text is
+included in MesloLGS-Apache-2.0.txt.
+
+Copyright © 2009 Apple Inc.
+Copyright © 2006 by Tavmjong Bah.
+Copyright © 2003 by Bitstream, Inc. All Rights Reserved.
+Menlo is a trademark of Apple Inc. Bitstream Vera is a trademark of
+Bitstream, Inc., designed by Jim Lyles.
+
+The Bitstream Vera and Arev permission notices appear in
+MesloLGS-Bitstream-Arev.txt. Source for these notices:
+https://github.com/dejavu-fonts/dejavu-fonts/blob/version_2_37/LICENSE

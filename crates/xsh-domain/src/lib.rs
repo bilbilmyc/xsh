@@ -40,6 +40,13 @@ pub enum AuthenticationMethod {
     PrivateKey {
         #[serde(rename = "privateKeyPath", alias = "private_key_path")]
         private_key_path: PathBuf,
+        #[serde(
+            default,
+            rename = "certificatePath",
+            alias = "certificate_path",
+            skip_serializing_if = "Option::is_none"
+        )]
+        certificate_path: Option<PathBuf>,
         #[serde(rename = "passphraseRef", alias = "passphrase_ref")]
         passphrase_ref: Option<String>,
     },
@@ -58,6 +65,9 @@ pub enum AuthenticationMethod {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalProfile {
+    /// Attach to this remote tmux session after opening the PTY; absent in legacy profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_session: Option<String>,
     pub terminal_type: String,
     pub encoding: String,
     pub scrollback_lines: u32,
@@ -72,9 +82,25 @@ pub struct TerminalProfile {
     pub key_mappings: Vec<TerminalKeyMapping>,
 }
 
+impl TerminalProfile {
+    pub fn validate_tmux_session(&self) -> Result<(), &'static str> {
+        if let Some(name) = &self.tmux_session
+            && (name.len() > 64
+                || !name.starts_with(|c: char| c.is_ascii_alphanumeric())
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+        {
+            return Err("tmux 会话名须以英文字母或数字开头，最多 64 个字符，可包含短横线和下划线");
+        }
+        Ok(())
+    }
+}
+
 impl Default for TerminalProfile {
     fn default() -> Self {
         Self {
+            tmux_session: None,
             terminal_type: "xterm-256color".into(),
             encoding: "utf-8".into(),
             scrollback_lines: 10_000,
@@ -471,6 +497,16 @@ pub struct AuthPrompt {
     pub echo: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthChallenge {
+    pub challenge_id: Uuid,
+    pub endpoint: String,
+    pub name: String,
+    pub instructions: String,
+    pub prompts: Vec<AuthPrompt>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum HostKeyRole {
@@ -494,10 +530,7 @@ pub struct HostKeyApproval {
 pub enum TerminalEvent {
     StateChanged(ConnectionState),
     Output(Vec<u8>),
-    AuthChallenge {
-        challenge_id: Uuid,
-        prompts: Vec<AuthPrompt>,
-    },
+    AuthChallenge(AuthChallenge),
     HostKeyUnknown(HostKeyApproval),
     HostKeyChanged {
         host: String,
@@ -684,6 +717,7 @@ mod tests {
 
         let private_key = AuthenticationMethod::PrivateKey {
             private_key_path: PathBuf::from("~/.ssh/id_ed25519"),
+            certificate_path: None,
             passphrase_ref: Some("xsh/keyPassphrase/test".into()),
         };
         assert_eq!(
@@ -712,6 +746,7 @@ mod tests {
             private_key,
             AuthenticationMethod::PrivateKey {
                 private_key_path: PathBuf::from("~/.ssh/id_ed25519"),
+                certificate_path: None,
                 passphrase_ref: None,
             }
         );
@@ -786,8 +821,28 @@ mod tests {
             }"#,
         )
         .unwrap();
+        assert!(profile.tmux_session.is_none());
         assert!(profile.triggers.is_empty());
         assert!(profile.key_mappings.is_empty());
+    }
+
+    #[test]
+    fn named_tmux_sessions_round_trip_and_reject_tmux_target_expressions() {
+        let mut profile = TerminalProfile {
+            tmux_session: Some("ops-1_dev".into()),
+            ..Default::default()
+        };
+        assert!(profile.validate_tmux_session().is_ok());
+        let json = serde_json::to_value(&profile).unwrap();
+        assert_eq!(json["tmuxSession"], "ops-1_dev");
+        assert_eq!(
+            serde_json::from_value::<TerminalProfile>(json).unwrap(),
+            profile
+        );
+        for invalid in ["", "-flag", "work:1", "other.pane", "two names", "$(id)"] {
+            profile.tmux_session = Some(invalid.into());
+            assert!(profile.validate_tmux_session().is_err(), "{invalid}");
+        }
     }
 
     #[test]

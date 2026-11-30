@@ -1,6 +1,8 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import type { MigrationExtras, MigrationPlan, MigrationPreview } from "./session-migration";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import type {
+  AuthChallenge,
   BackupImportSummary,
   ForwardHealth,
   ForwardInfo,
@@ -12,7 +14,7 @@ import type {
   RemoteDesktopWsBridge,
   RdpInput,
   RdpEvent,
-  SshConfigEntry,
+  SshConfigPreview,
   SshAgentKey,
   SshDiagnosticReport,
   HostKeyApproval,
@@ -56,7 +58,7 @@ export const api = {
   listSessions: () => invoke<SavedSession[]>("list_sessions"),
   listSshAgentKeys: () => invoke<SshAgentKey[]>("list_ssh_agent_keys"),
   getSshKeyDefaults: () => invoke<SshKeyDefaults>("get_ssh_key_defaults"),
-  listSshConfigEntries: () => invoke<SshConfigEntry[]>("list_ssh_config_entries"),
+  listSshConfigEntries: () => invoke<SshConfigPreview>("list_ssh_config_entries"),
   createSession: (draft: SessionDraft) =>
     invoke<SavedSession>("create_session", { draft }),
   updateSession: (id: Uuid, draft: SessionDraft) =>
@@ -134,8 +136,13 @@ export const api = {
   disconnectTerminal: (connectionId: Uuid) =>
     invoke<void>("disconnect_terminal", { connectionId }),
 
-  connectSftp: (sessionId: Uuid) =>
-    invoke<SftpConnectResponse>("connect_sftp", { sessionId }),
+  connectSftp: (sessionId: Uuid, onChallenge: (challenge: AuthChallenge) => void, terminalConnectionId?: Uuid | null) => {
+    const onAuth = new Channel<AuthChallenge>();
+    onAuth.onmessage = onChallenge;
+    return invoke<SftpConnectResponse>("connect_sftp", { sessionId, onAuth, terminalConnectionId });
+  },
+  respondSftpAuth: (challengeId: string, responses: string[] | null) =>
+    invoke<void>("sftp_respond_auth", { challengeId, responses }),
   configureSftpTransfers: (policy: SftpTransferPolicy) =>
     invoke<SftpTransferPolicy>("configure_sftp_transfers", { policy }),
   disconnectSftp: (connectionId: Uuid) =>
@@ -211,10 +218,14 @@ export const api = {
   importCredentialsBackup: (sourcePath: string, password: string) =>
     invoke<BackupImportSummary>("import_credentials_backup", { sourcePath, password }),
 
-  exportSessions: (targetPath: string, password: string, includeKnownHosts: boolean) =>
-    invoke<void>("export_sessions", { targetPath, password, includeKnownHosts }),
-  importSessions: (sourcePath: string, password: string) =>
-    invoke<ImportSummary>("import_sessions", { sourcePath, password }),
+  exportSessions: (targetPath: string, password: string, includeKnownHosts: boolean, extras?: MigrationExtras) =>
+    invoke<void>("export_sessions", { targetPath, password, includeKnownHosts, extras }),
+  inspectSessionPack: (sourcePath: string, password: string) =>
+    invoke<MigrationPreview>("inspect_session_pack", { sourcePath, password }),
+  importSessions: (sourcePath: string, password: string, plan: MigrationPlan) =>
+    invoke<ImportSummary>("import_sessions", { sourcePath, password, plan }),
+  pendingSessionRestores: () => invoke<[string, MigrationExtras][]>("pending_session_restores"),
+  finishSessionRestore: (id: string) => invoke<void>("finish_session_restore", { id }),
   exportWorkspaces: (targetPath: string, password: string, payload: string) =>
     invoke<void>("export_workspaces", { targetPath, password, payload }),
   importWorkspaces: (sourcePath: string, password: string) =>

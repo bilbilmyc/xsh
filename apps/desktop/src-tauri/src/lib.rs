@@ -1,4 +1,7 @@
 mod ai;
+mod session_migration;
+mod sftp_auth;
+use session_migration::{MigrationExtras, MigrationPlan};
 mod remote_desktop;
 mod remote_desktop_bridge;
 mod updates;
@@ -29,7 +32,9 @@ use xsh_security::{
     SESSION_EXPORT_MAGIC, WORKSPACE_EXPORT_MAGIC, decrypt_export_payload, encrypt_export_payload,
 };
 use xsh_sftp::{SftpConnectOptions, SftpManager, SftpManagerError};
-use xsh_ssh::config::{SshConfigEntry, resolve_proxy_jump_async, user_home_directory};
+use xsh_ssh::config::{
+    SshConfigEntry, SshConfigPreview, resolve_proxy_jump_async, user_home_directory,
+};
 use xsh_ssh::{
     ConnectOptions, ForwardInfo, RuntimeAuthentication, SshAgentKey, SshDiagnosticReport,
     SshSessionManager, diagnose_connection, list_agent_keys, validate_dimensions,
@@ -41,6 +46,7 @@ struct AppState {
     repository: Arc<SessionRepository>,
     credentials: Arc<LocalCredentialStore>,
     credential_lifecycle: tokio::sync::Mutex<()>,
+    sftp_auth: sftp_auth::PendingChallenges,
     ssh: SshSessionManager,
     sftp: SftpManager,
     rdp: xsh_rdp::RdpManager,
@@ -74,7 +80,7 @@ struct LocalSyncEntry {
     modified_at_unix: Option<u64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ImportSummary {
     groups_created: usize,
@@ -102,11 +108,13 @@ struct SessionExportPayload {
     schema_version: u32,
     bundle: SessionBundle,
     credentials: Vec<CredentialRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extras: Option<MigrationExtras>,
 }
 
 impl SessionExportPayload {
     const FORMAT: &'static str = "xsh-session-export";
-    const SCHEMA_VERSION: u32 = 2;
+    const SCHEMA_VERSION: u32 = 3;
 }
 
 #[derive(Debug, Serialize)]
@@ -221,7 +229,7 @@ async fn trust_session_host_key(
     let repository = Arc::clone(&state.repository);
     run_storage_operation(move || {
         repository
-            .save_known_host(known_host)
+            .trust_first_host_key(known_host)
             .map_err(display_error)
     })
     .await
@@ -259,7 +267,7 @@ async fn get_ssh_key_defaults() -> CommandResult<SshKeyDefaults> {
 }
 
 #[tauri::command]
-async fn list_ssh_config_entries() -> CommandResult<Vec<SshConfigEntry>> {
+async fn list_ssh_config_entries() -> CommandResult<SshConfigPreview> {
     SshConfigEntry::read_user_config_async()
         .await
         .map_err(display_error)
@@ -347,9 +355,15 @@ async fn diagnose_session(
     session_id: SessionId,
 ) -> CommandResult<SshDiagnosticReport> {
     let session = require_session_async(&state, session_id).await?;
-    diagnose_connection(session.host, session.port, session.proxy_jump)
-        .await
-        .map_err(display_error)
+    diagnose_connection(
+        session.host,
+        session.port,
+        session.proxy_jump,
+        &session.username,
+        session.proxy_jump_username.as_deref(),
+    )
+    .await
+    .map_err(display_error)
 }
 
 #[tauri::command]
@@ -363,10 +377,8 @@ async fn connect_terminal(
     validate_dimensions(columns, rows).map_err(display_error)?;
     let session = require_session_async(&state, session_id).await?;
     let authentication = resolve_authentication(&state, &session).await?;
-    let proxy_jump_authentication = resolve_proxy_jump_authentication(&state, &session).await?;
+    let proxy_route = resolve_session_route(&state, &session, &authentication).await?;
     let known_host = find_known_host_for(&state, &session.host, session.port).await?;
-    let proxy_jump_known_host =
-        find_proxy_jump_known_host(&state, session.proxy_jump.as_deref()).await?;
     let auto_start_profiles = session
         .forward_profiles
         .iter()
@@ -381,13 +393,11 @@ async fn connect_terminal(
     let subscription = state
         .ssh
         .connect(ConnectOptions {
-            session_id,
+            session_version: (&session).into(),
             host: session.host.clone(),
             port: session.port,
             username: session.username.clone(),
-            proxy_jump: session.proxy_jump.clone(),
-            proxy_jump_username: session.proxy_jump_username.clone(),
-            proxy_jump_authentication,
+            proxy_route,
             authentication,
             terminal: session.terminal,
             keepalive_seconds: session.keepalive_seconds,
@@ -396,7 +406,6 @@ async fn connect_terminal(
             initial_directory: session.initial_directory.clone(),
             startup_command: session.startup_command.clone(),
             known_host,
-            proxy_jump_known_host,
         })
         .await;
     let connection_id = subscription.connection_id;
@@ -847,27 +856,57 @@ async fn disconnect_terminal(
 async fn connect_sftp(
     state: State<'_, AppState>,
     session_id: SessionId,
+    terminal_connection_id: Option<ConnectionId>,
+    on_auth: Channel<xsh_domain::AuthChallenge>,
 ) -> CommandResult<SftpConnectResponse> {
     let session = require_session_async(&state, session_id).await?;
-    let authentication = resolve_authentication(&state, &session).await?;
-    let proxy_jump_authentication = resolve_proxy_jump_authentication(&state, &session).await?;
     let known_host = find_known_host_for(&state, &session.host, session.port).await?;
-    let proxy_jump_known_host =
-        find_proxy_jump_known_host(&state, session.proxy_jump.as_deref()).await?;
+    if let (Some(id), Some(key)) = (terminal_connection_id, known_host.as_ref())
+        && let Some(transport) = state
+            .ssh
+            .authenticated_transport(
+                id,
+                (&session).into(),
+                &session.username,
+                &session.host,
+                session.port,
+                &key.fingerprint,
+            )
+            .await
+        && let Ok(result) = state
+            .sftp
+            .connect_shared(
+                session.id,
+                &session.host,
+                session.port,
+                &key.fingerprint,
+                transport,
+            )
+            .await
+    {
+        return Ok(SftpConnectResponse::Connected {
+            connection_id: result.connection_id,
+        });
+    }
+    let authentication = resolve_authentication(&state, &session).await?;
+    let proxy_route = resolve_session_route(&state, &session, &authentication).await?;
     match state
         .sftp
-        .connect(SftpConnectOptions {
-            session_id: Some(session_id),
-            host: session.host,
-            port: session.port,
-            username: session.username,
-            proxy_jump: session.proxy_jump,
-            proxy_jump_username: session.proxy_jump_username,
-            proxy_jump_authentication,
-            authentication,
-            known_host,
-            proxy_jump_known_host,
-        })
+        .connect(
+            SftpConnectOptions {
+                session_id: Some(session_id),
+                host: session.host,
+                port: session.port,
+                username: session.username,
+                proxy_route,
+                authentication,
+                known_host,
+            },
+            &mut sftp_auth::Prompter {
+                pending: &state.sftp_auth,
+                channel: on_auth,
+            },
+        )
         .await
     {
         Ok(result) => Ok(SftpConnectResponse::Connected {
@@ -1382,8 +1421,9 @@ async fn export_sessions(
     target_path: PathBuf,
     password: String,
     include_known_hosts: bool,
+    extras: Option<MigrationExtras>,
 ) -> CommandResult<()> {
-    export_sessions_impl(&state, target_path, password, include_known_hosts).await
+    export_sessions_impl(&state, target_path, password, include_known_hosts, extras).await
 }
 
 async fn export_sessions_impl(
@@ -1391,8 +1431,13 @@ async fn export_sessions_impl(
     target_path: PathBuf,
     password: String,
     include_known_hosts: bool,
+    extras: Option<MigrationExtras>,
 ) -> CommandResult<()> {
     validate_export_password(&password)?;
+    if let Some(extras) = &extras {
+        extras.validate()?;
+    }
+    let _lifecycle = state.credential_lifecycle.lock().await;
     let bundle = {
         let repository = Arc::clone(&state.repository);
         run_storage_operation(move || {
@@ -1433,6 +1478,7 @@ async fn export_sessions_impl(
         schema_version: SessionExportPayload::SCHEMA_VERSION,
         bundle,
         credentials,
+        extras,
     };
     let payload = serde_json::to_vec(&payload).map_err(display_error)?;
     let encrypted = run_export_crypto_operation(move || {
@@ -1447,29 +1493,44 @@ async fn import_sessions(
     state: State<'_, AppState>,
     source_path: PathBuf,
     password: String,
+    plan: MigrationPlan,
 ) -> CommandResult<ImportSummary> {
-    import_sessions_impl(&state, source_path, password).await
+    session_migration::commit(&state, source_path, password, plan).await
 }
 
-async fn import_sessions_impl(
-    state: &AppState,
+async fn read_session_pack(
     source_path: PathBuf,
     password: String,
-) -> CommandResult<ImportSummary> {
+) -> CommandResult<(
+    SessionBundle,
+    Vec<CredentialRecord>,
+    MigrationExtras,
+    String,
+)> {
+    use sha2::Digest;
     validate_export_password(&password)?;
     let encrypted = read_export_file(&source_path).await?;
+    let digest = format!("{:x}", sha2::Sha256::digest(&encrypted));
     let json = run_export_crypto_operation(move || {
         decrypt_export_payload(SESSION_EXPORT_MAGIC, &password, &encrypted).map_err(display_error)
     })
     .await?;
-    let (bundle, credentials) = match serde_json::from_slice::<SessionExportPayload>(&json) {
+    let (bundle, credentials, extras) = match serde_json::from_slice::<SessionExportPayload>(&json)
+    {
         Ok(payload) => {
             if payload.format != SessionExportPayload::FORMAT
-                || payload.schema_version != SessionExportPayload::SCHEMA_VERSION
+                || !matches!(
+                    payload.schema_version,
+                    2 | SessionExportPayload::SCHEMA_VERSION
+                )
             {
                 return Err("会话导出文件版本不受支持，请使用同版本 XSH 重新导出".into());
             }
-            (payload.bundle, payload.credentials)
+            (
+                payload.bundle,
+                payload.credentials,
+                payload.extras.unwrap_or_default(),
+            )
         }
         Err(_) => {
             // Keep importing v1 encrypted session packs created before the
@@ -1478,19 +1539,24 @@ async fn import_sessions_impl(
             let mut bundle: SessionBundle = serde_json::from_slice(&json)
                 .map_err(|_| "会话导出文件内容无效或版本过旧，请重新导出".to_owned())?;
             for session in &mut bundle.sessions {
+                if let Some(profile) = &mut session.remote_desktop {
+                    profile.credential_ref = None;
+                }
                 session.authentication = strip_credential_references(&session.authentication);
                 session.proxy_jump_authentication = session
                     .proxy_jump_authentication
                     .as_ref()
                     .map(strip_credential_references);
             }
-            (bundle, Vec::new())
+            (bundle, Vec::new(), MigrationExtras::default())
         }
     };
     bundle.validate().map_err(display_error)?;
+    session_migration::validate_structure(&bundle)?;
     // Validate the complete payload before creating any rows, so malformed
     // startup commands or credentials cannot leave a half-imported directory tree behind.
     for session in &bundle.sessions {
+        session.terminal.validate_tmux_session()?;
         validate_startup_command(session.startup_command.as_deref())?;
         ensure_authentication_credential_namespace(&session.authentication)?;
         if let Some(authentication) = &session.proxy_jump_authentication {
@@ -1502,7 +1568,10 @@ async fn import_sessions_impl(
     }
     for credential in &credentials {
         ensure_session_credential_reference(&credential.credential_ref)?;
-        if credential.credential_ref.trim().is_empty() || credential.secret.is_empty() {
+        if credential.credential_ref.trim().is_empty()
+            || credential.secret.is_empty()
+            || credential.kind == "ai-api-key"
+        {
             return Err("会话导出文件包含无效凭据记录".into());
         }
     }
@@ -1515,7 +1584,8 @@ async fn import_sessions_impl(
         .iter()
         .map(|credential| credential.credential_ref.as_str())
         .collect::<std::collections::BTreeSet<_>>();
-    if referenced_refs.len() != provided_refs.len()
+    if provided_refs.len() != credentials.len()
+        || referenced_refs.len() != provided_refs.len()
         || referenced_refs
             .iter()
             .any(|reference| !provided_refs.contains(reference.as_str()))
@@ -1523,91 +1593,8 @@ async fn import_sessions_impl(
         return Err("会话导出文件中的登录凭据与会话配置不匹配".into());
     }
 
-    let _credential_lifecycle = state.credential_lifecycle.lock().await;
-    let group_count = bundle.groups.len();
-    let session_count = bundle.sessions.len();
-    let repository = Arc::clone(&state.repository);
-    let groups_bundle = bundle.groups.clone();
-    let group_map = run_storage_operation(move || {
-        let mut group_map = HashMap::new();
-        for group in &groups_bundle {
-            let created = repository
-                .create_group(SessionGroupDraft {
-                    parent_id: None,
-                    name: group.name.clone(),
-                    color: group.color.clone(),
-                    sort_order: group.sort_order,
-                })
-                .map_err(display_error)?;
-            group_map.insert(group.id, created.id);
-        }
-        for group in &groups_bundle {
-            if let Some(new_id) = group_map.get(&group.id).copied() {
-                repository
-                    .update_group(
-                        new_id,
-                        SessionGroupDraft {
-                            parent_id: group.parent_id.and_then(|id| group_map.get(&id).copied()),
-                            name: group.name.clone(),
-                            color: group.color.clone(),
-                            sort_order: group.sort_order,
-                        },
-                    )
-                    .map_err(display_error)?;
-            }
-        }
-        Ok(group_map)
-    })
-    .await?;
-
-    let credentials_store = Arc::clone(&state.credentials);
-    let credential_summary = run_credential_mutation(move || {
-        credentials_store
-            .import_selected(&credentials)
-            .map_err(display_error)
-    })
-    .await?;
-
-    let repository = Arc::clone(&state.repository);
-    run_storage_operation(move || {
-        for session in &bundle.sessions {
-            repository
-                .create_session(SessionDraft {
-                    kind: session.kind,
-                    group_id: session.group_id.and_then(|id| group_map.get(&id).copied()),
-                    name: session.name.clone(),
-                    host: session.host.clone(),
-                    port: session.port,
-                    username: session.username.clone(),
-                    proxy_jump: session.proxy_jump.clone(),
-                    proxy_jump_username: session.proxy_jump_username.clone(),
-                    proxy_jump_authentication: session.proxy_jump_authentication.clone(),
-                    authentication: session.authentication.clone(),
-                    terminal: session.terminal.clone(),
-                    forward_profiles: session.forward_profiles.clone(),
-                    remote_desktop: session.remote_desktop.clone(),
-                    initial_directory: session.initial_directory.clone(),
-                    startup_command: session.startup_command.clone(),
-                    keepalive_seconds: session.keepalive_seconds,
-                    auto_reconnect: session.auto_reconnect,
-                    environment: session.environment.clone(),
-                    color: session.color.clone(),
-                    notes: session.notes.clone(),
-                    tags: session.tags.clone(),
-                    favorite: session.favorite,
-                })
-                .map_err(display_error)?;
-        }
-        Ok(())
-    })
-    .await?;
-
-    Ok(ImportSummary {
-        groups_created: group_count,
-        sessions_created: session_count,
-        credentials_imported: credential_summary.imported,
-        credentials_overwritten: credential_summary.overwritten,
-    })
+    extras.validate()?;
+    Ok((bundle, credentials, extras, digest))
 }
 
 #[tauri::command]
@@ -1700,20 +1687,44 @@ async fn read_export_file(path: &PathBuf) -> CommandResult<Vec<u8>> {
         .map_err(|error| format!("无法读取加密导出文件：{error}"))
 }
 
-async fn find_proxy_jump_known_host(
+async fn resolve_session_route(
     state: &AppState,
-    proxy_jump: Option<&str>,
-) -> CommandResult<Option<KnownHost>> {
-    let Some(proxy_jump) = proxy_jump else {
-        return Ok(None);
+    session: &SavedSession,
+    target_auth: &RuntimeAuthentication,
+) -> CommandResult<Vec<xsh_ssh::RuntimeJump>> {
+    let Some(spec) = session.proxy_jump.as_deref() else {
+        return Ok(vec![]);
     };
-    let proxy = resolve_proxy_jump_async(proxy_jump)
-        .await
-        .map_err(display_error)?;
-    let Some(proxy) = proxy else {
-        return Ok(None);
-    };
-    find_known_host_for(state, &proxy.host, proxy.port).await
+    let hops = resolve_proxy_jump_async(
+        spec,
+        &session.username,
+        session.proxy_jump_username.as_deref(),
+    )
+    .await
+    .map_err(display_error)?;
+    let configured_first = spec.split(',').next().unwrap_or_default();
+    let first_auth = resolve_proxy_jump_authentication(state, session).await?;
+    let mut route = Vec::with_capacity(hops.len());
+    for hop in hops {
+        if hop.host.eq_ignore_ascii_case(&session.host) && hop.port == session.port {
+            return Err(format!(
+                "ProxyJump 路由包含目标本身：{}:{}",
+                hop.host, hop.port
+            ));
+        }
+        let authentication =
+            hop.authentication_for(configured_first, first_auth.as_ref(), target_auth);
+        let username = hop.username.unwrap_or_else(|| session.username.clone());
+        let known_host = find_known_host_for(state, &hop.host, hop.port).await?;
+        route.push(xsh_ssh::RuntimeJump {
+            host: hop.host,
+            port: hop.port,
+            username,
+            authentication,
+            known_host,
+        });
+    }
+    Ok(route)
 }
 
 async fn validate_session_host_key_endpoint(
@@ -1727,14 +1738,20 @@ async fn validate_session_host_key_endpoint(
                 .proxy_jump
                 .as_deref()
                 .ok_or_else(|| "该会话未配置 ProxyJump，不能确认此 Host Key".to_owned())?;
-            let proxy = resolve_proxy_jump_async(proxy_jump)
-                .await
-                .map_err(display_error)?
-                .ok_or_else(|| "该会话的 ProxyJump 配置为空，不能确认此 Host Key".to_owned())?;
-            if approval.host != proxy.host || approval.port != proxy.port {
+            let route = resolve_proxy_jump_async(
+                proxy_jump,
+                &session.username,
+                session.proxy_jump_username.as_deref(),
+            )
+            .await
+            .map_err(display_error)?;
+            if !route
+                .iter()
+                .any(|hop| hop.host == approval.host && hop.port == approval.port)
+            {
                 return Err(format!(
-                    "Host Key 端点与会话 ProxyJump 不匹配：期望 {}:{}，收到 {}:{}",
-                    proxy.host, proxy.port, approval.host, approval.port
+                    "Host Key 端点不在此会话的 ProxyJump 路由中：{}:{}",
+                    approval.host, approval.port
                 ));
             }
             return Ok(());
@@ -1898,8 +1915,10 @@ async fn resolve_authentication_method(
     authentication: &AuthenticationMethod,
 ) -> CommandResult<RuntimeAuthentication> {
     match authentication {
-        AuthenticationMethod::Password { credential_ref }
-        | AuthenticationMethod::KeyboardInteractive { credential_ref } => {
+        AuthenticationMethod::KeyboardInteractive { .. } => {
+            Ok(RuntimeAuthentication::KeyboardInteractive)
+        }
+        AuthenticationMethod::Password { credential_ref } => {
             let reference = credential_ref
                 .as_ref()
                 .ok_or_else(|| format!("{label}没有保存密码，请编辑会话并重新保存密码"))?;
@@ -1912,6 +1931,7 @@ async fn resolve_authentication_method(
         }
         AuthenticationMethod::PrivateKey {
             private_key_path,
+            certificate_path,
             passphrase_ref,
         } => {
             let passphrase = match passphrase_ref {
@@ -1922,6 +1942,7 @@ async fn resolve_authentication_method(
             };
             Ok(RuntimeAuthentication::PrivateKey {
                 private_key_path: expand_user_path(private_key_path),
+                certificate_path: certificate_path.as_ref().map(|path| expand_user_path(path)),
                 passphrase,
             })
         }
@@ -2039,14 +2060,15 @@ fn strip_credential_references(authentication: &AuthenticationMethod) -> Authent
             }
         }
         AuthenticationMethod::PrivateKey {
-            private_key_path, ..
+            private_key_path,
+            certificate_path,
+            ..
         } => AuthenticationMethod::PrivateKey {
             private_key_path: private_key_path.clone(),
+            certificate_path: certificate_path.clone(),
             passphrase_ref: None,
         },
-        AuthenticationMethod::Agent { .. } => AuthenticationMethod::Agent {
-            identity_fingerprint: None,
-        },
+        AuthenticationMethod::Agent { .. } => authentication.clone(),
     }
 }
 
@@ -2073,6 +2095,7 @@ async fn validate_session_draft(
     if draft.port == 0 {
         return Err("SSH port must be greater than zero".into());
     }
+    draft.terminal.validate_tmux_session()?;
     validate_startup_command(draft.startup_command.as_deref())?;
     if let Some(reference) = draft
         .remote_desktop
@@ -2316,6 +2339,7 @@ pub fn run() {
                 repository: Arc::new(repository),
                 credentials,
                 credential_lifecycle: tokio::sync::Mutex::new(()),
+                sftp_auth: Default::default(),
                 ssh: SshSessionManager::new(),
                 sftp: SftpManager::new(),
                 rdp: xsh_rdp::RdpManager::default(),
@@ -2409,6 +2433,7 @@ pub fn run() {
             terminal_resize,
             disconnect_terminal,
             connect_sftp,
+            sftp_auth::sftp_respond_auth,
             disconnect_sftp,
             release_sftp_connection,
             list_transfers,
@@ -2438,6 +2463,9 @@ pub fn run() {
             import_credentials_backup,
             export_sessions,
             import_sessions,
+            session_migration::inspect_session_pack,
+            session_migration::pending_session_restores,
+            session_migration::finish_session_restore,
             export_workspaces,
             import_workspaces,
         ])
@@ -2505,6 +2533,7 @@ mod tests {
             },
             Some(AuthenticationMethod::PrivateKey {
                 private_key_path: "~/.ssh/proxy".into(),
+                certificate_path: None,
                 passphrase_ref: Some(proxy_ref.into()),
             }),
         );
@@ -2641,6 +2670,7 @@ mod tests {
                 repository: Arc::new(repository),
                 credentials: Arc::new(credentials),
                 credential_lifecycle: tokio::sync::Mutex::new(()),
+                sftp_auth: Default::default(),
                 ssh: SshSessionManager::new(),
                 sftp: SftpManager::new(),
                 rdp: xsh_rdp::RdpManager::default(),
@@ -2707,6 +2737,15 @@ mod tests {
         std::fs::write(path, encrypted).unwrap();
     }
 
+    async fn import_sessions_impl(
+        state: &AppState,
+        path: PathBuf,
+        password: String,
+    ) -> CommandResult<ImportSummary> {
+        let preview = session_migration::inspect(path.clone(), password.clone()).await?;
+        session_migration::commit(state, path, password, MigrationPlan::new(preview.digest)).await
+    }
+
     #[tokio::test]
     async fn import_sessions_v1_pack_strips_credential_references() {
         let (state, directory) = scratch_app_state("v1");
@@ -2716,6 +2755,7 @@ mod tests {
             },
             Some(AuthenticationMethod::PrivateKey {
                 private_key_path: "~/.ssh/legacy".into(),
+                certificate_path: None,
                 passphrase_ref: Some("xsh-local/key-passphrase/legacy".into()),
             }),
         );
@@ -2761,6 +2801,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn import_sessions_preflight_maps_foreign_keys_and_workspace_tabs() {
+        use serde_json::json;
+        let (state, directory) = scratch_app_state("migration");
+        let old = r"C:\Users\other\.ssh\id_ed25519";
+        let auth = AuthenticationMethod::PrivateKey {
+            private_key_path: old.into(),
+            passphrase_ref: None,
+            certificate_path: None,
+        };
+        let mut session = saved_session(auth.clone(), Some(auth));
+        session.proxy_jump = Some("jump.example".into());
+        let previous_id = session.id;
+        let file = directory.join("move.xshpack");
+        let key = directory.join("replacement");
+        std::fs::write(&key, b"test fixture").unwrap();
+        let extras = json!({ "workspaces": [{ "id":"work", "name":"Ops", "createdAt":"2025-01-01", "updatedAt":"2025-01-01",
+            "snapshot": {"version":1, "paneLayout":"single","activeTabId":"tab","secondaryTabId":null,
+                "tabs":[{"id":"tab","sessionId":previous_id,"locked":false,"color":null}]}
+        }]});
+        let payload = json!({"format":SessionExportPayload::FORMAT,"schemaVersion":3,"bundle":export_bundle_fixture(session),"credentials":[],"extras":extras});
+        write_encrypted_export(&file, "test", &serde_json::to_vec(&payload).unwrap());
+        let preview = session_migration::inspect(file.clone(), "test".into())
+            .await
+            .unwrap();
+        let view = serde_json::to_value(&preview).unwrap();
+        assert_eq!(view["checks"][0]["status"], "missingFile");
+        assert_eq!(view["checks"][1]["jump"], true);
+        assert_eq!(view["checks"][1]["source"], old);
+        assert!(state.repository.list_sessions().unwrap().is_empty());
+        assert!(
+            state
+                .repository
+                .pending_session_restores()
+                .unwrap()
+                .is_empty()
+        );
+
+        let wrong_file = MigrationPlan::new("stale".into());
+        assert!(
+            session_migration::commit(&state, file.clone(), "test".into(), wrong_file)
+                .await
+                .is_err()
+        );
+        assert!(state.repository.list_sessions().unwrap().is_empty());
+        let plan = json!({"requestId":Uuid::new_v4(),"digest":preview.digest, "files":{(old):key},"restoreWorkspaces":true});
+        // Replaying the same confirmation after IPC response loss must return the
+        // original receipt even if the mapped file has since become unavailable.
+        for _ in 0..2 {
+            session_migration::commit(
+                &state,
+                file.clone(),
+                "test".into(),
+                serde_json::from_value(plan.clone()).unwrap(),
+            )
+            .await
+            .unwrap();
+            let _ = std::fs::remove_file(&key);
+        }
+        assert_eq!(state.repository.list_sessions().unwrap().len(), 1);
+        assert_eq!(
+            state.repository.pending_session_restores().unwrap().len(),
+            1
+        );
+        let imported = state.repository.list_sessions().unwrap().pop().unwrap();
+        for auth in [
+            Some(&imported.authentication),
+            imported.proxy_jump_authentication.as_ref(),
+        ] {
+            assert!(
+                matches!(auth, Some(AuthenticationMethod::PrivateKey {private_key_path, ..}) if *private_key_path == key)
+            );
+        }
+        let pending = state.repository.pending_session_restores().unwrap();
+        let restored: serde_json::Value = serde_json::from_str(&pending[0].1).unwrap();
+        assert_ne!(previous_id, imported.id);
+        assert_eq!(
+            restored["workspaces"][0]["snapshot"]["tabs"][0]["sessionId"],
+            imported.id.to_string()
+        );
+        drop(state);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
     async fn import_sessions_v2_restores_credentials_and_rejects_mismatches() {
         let (source, source_directory) = scratch_app_state("v2-source");
         let (target, target_directory) = scratch_app_state("v2-target");
@@ -2782,9 +2906,10 @@ mod tests {
             .unwrap();
         let payload = SessionExportPayload {
             format: SessionExportPayload::FORMAT.into(),
-            schema_version: SessionExportPayload::SCHEMA_VERSION,
+            schema_version: 2,
             bundle,
             credentials,
+            extras: None,
         };
 
         let valid_path = source_directory.join("v2.xshpack");

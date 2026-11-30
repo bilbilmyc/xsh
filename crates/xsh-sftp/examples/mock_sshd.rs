@@ -35,6 +35,8 @@ const BANNER: &str =
 
 #[derive(Clone)]
 struct Server {
+    #[cfg(test)]
+    probe: Option<Arc<acceptance::ReadProbe>>,
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
     sftp_channels: Arc<Mutex<std::collections::HashSet<ChannelId>>>,
     /// direct-tcpip channels route their inbound bytes to the proxy task
@@ -73,6 +75,8 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let mut server = Server {
+        #[cfg(test)]
+        probe: None,
         channels: Arc::new(Mutex::new(HashMap::new())),
         sftp_channels: Arc::new(Mutex::new(std::collections::HashSet::new())),
         direct_tcp_senders: Arc::new(Mutex::new(HashMap::new())),
@@ -102,6 +106,29 @@ impl russh::server::Handler for Server {
 
     async fn auth_password(&mut self, _user: &str, _password: &str) -> Result<Auth, Self::Error> {
         Ok(Auth::Accept)
+    }
+
+    #[cfg(test)]
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        _: &str,
+        _: &str,
+        response: Option<russh::server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        if let Some(mut answers) = response {
+            return Ok(
+                if answers.next().is_some_and(|s| s.as_ref() == b"fixture-otp") {
+                    Auth::Accept
+                } else {
+                    Auth::reject()
+                },
+            );
+        }
+        Ok(Auth::Partial {
+            name: "SFTP 测试认证".into(),
+            instructions: "测试验证码".into(),
+            prompts: std::borrow::Cow::Owned(vec![("OTP".into(), false)]),
+        })
     }
 
     async fn auth_publickey(
@@ -241,6 +268,8 @@ impl russh::server::Handler for Server {
         // excluded from terminal handling.
         self.sftp_channels.lock().await.insert(channel.id());
         let handler = MockSftp {
+            #[cfg(test)]
+            probe: self.probe.clone(),
             root: self.root.clone(),
             handles: HashMap::new(),
             next_handle: 0,
@@ -359,15 +388,25 @@ impl Server {
 }
 
 struct MockSftp {
+    #[cfg(test)]
+    probe: Option<Arc<acceptance::ReadProbe>>,
     root: PathBuf,
     handles: HashMap<String, SftpHandle>,
     next_handle: u64,
 }
 
 enum SftpHandle {
-    Read { file: std::fs::File },
-    Write { file: std::fs::File },
-    Dir { entries: std::vec::IntoIter<File> },
+    Read {
+        file: std::fs::File,
+        #[cfg(test)]
+        observed: bool,
+    },
+    Write {
+        file: std::fs::File,
+    },
+    Dir {
+        entries: std::vec::IntoIter<File>,
+    },
 }
 
 impl MockSftp {
@@ -456,8 +495,14 @@ impl SftpHandler for MockSftp {
         let handle = self.next_handle(id);
         if pflags.contains(OpenFlags::READ) {
             let file = std::fs::File::open(&path).map_err(|_| StatusCode::NoSuchFile)?;
-            self.handles
-                .insert(handle.handle.clone(), SftpHandle::Read { file });
+            self.handles.insert(
+                handle.handle.clone(),
+                SftpHandle::Read {
+                    file,
+                    #[cfg(test)]
+                    observed: filename == "/payload-0.bin",
+                },
+            );
         } else if pflags.contains(OpenFlags::CREATE) {
             let file = if pflags.contains(OpenFlags::EXCLUDE) {
                 std::fs::OpenOptions::new()
@@ -498,15 +543,31 @@ impl SftpHandler for MockSftp {
         len: u32,
     ) -> Result<Data, Self::Error> {
         use std::io::{Read, Seek, SeekFrom};
-        let Some(SftpHandle::Read { file }) = self.handles.get_mut(&handle) else {
+        let Some(SftpHandle::Read {
+            file,
+            #[cfg(test)]
+            observed,
+        }) = self.handles.get_mut(&handle)
+        else {
             return Err(StatusCode::NoSuchFile);
         };
+        #[cfg(test)]
+        if *observed
+            && let Some(probe) = &self.probe
+            && probe.should_fail(offset)
+        {
+            return Err(StatusCode::Failure);
+        }
         file.seek(SeekFrom::Start(offset))
             .map_err(|_| StatusCode::Failure)?;
         let mut buffer = vec![0_u8; len as usize];
         let read = file.read(&mut buffer).map_err(|_| StatusCode::Failure)?;
         if read == 0 {
             return Err(StatusCode::Eof);
+        }
+        #[cfg(test)]
+        if *observed && let Some(probe) = &self.probe {
+            probe.record(read);
         }
         buffer.truncate(read);
         Ok(Data { id, data: buffer })
@@ -655,3 +716,145 @@ impl SftpHandler for MockSftp {
         Ok(Self::ok_status(id))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xsh_domain::{ConnectionState, HostKeyApproval, HostKeyRole, TerminalEvent};
+    use xsh_ssh::{
+        ConnectOptions, RuntimeAuthentication, SshSessionManager, validate_host_key_approval,
+    };
+
+    #[tokio::test]
+    async fn sftp_channel_survives_terminal_close_without_a_second_ssh_handshake() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let private_key = decode_secret_key(HOST_KEY_PEM, None).unwrap();
+            let mut public_key = private_key.public_key().clone();
+            public_key.set_comment("");
+            let known = validate_host_key_approval(&HostKeyApproval {
+                role: HostKeyRole::Target,
+                host: "127.0.0.1".into(),
+                port,
+                key_type: public_key.algorithm().to_string(),
+                public_key: public_key.to_openssh().unwrap(),
+                fingerprint: public_key
+                    .fingerprint(russh::keys::HashAlg::Sha256)
+                    .to_string(),
+            })
+            .unwrap();
+            let server = Server {
+                probe: None,
+                channels: Default::default(),
+                sftp_channels: Default::default(),
+                direct_tcp_senders: Default::default(),
+                root: std::env::temp_dir(),
+                pending_line: String::new(),
+            };
+            let sshd = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                drop(listener); // A second SSH connection cannot succeed.
+                russh::server::run_stream(
+                    Arc::new(russh::server::Config {
+                        keys: vec![private_key],
+                        ..Default::default()
+                    }),
+                    socket,
+                    server,
+                )
+                .await
+                .unwrap()
+                .await
+            });
+            let ssh = SshSessionManager::new();
+            let id = uuid::Uuid::new_v4();
+            let version = xsh_ssh::SessionVersion {
+                id,
+                updated_at: known.first_seen,
+            };
+            let mut terminal = ssh
+                .connect(ConnectOptions {
+                    session_version: version,
+                    host: "127.0.0.1".into(),
+                    port,
+                    username: "fixture".into(),
+                    proxy_route: vec![],
+                    authentication: RuntimeAuthentication::Password(
+                        "fixture-only".to_owned().into(),
+                    ),
+                    terminal: Default::default(),
+                    keepalive_seconds: 0,
+                    columns: 80,
+                    rows: 24,
+                    initial_directory: None,
+                    startup_command: None,
+                    known_host: Some(known.clone()),
+                })
+                .await;
+            while !matches!(
+                terminal.events.recv().await.unwrap(),
+                TerminalEvent::StateChanged(ConnectionState::Connected)
+            ) {}
+            assert!(
+                ssh.authenticated_transport(
+                    terminal.connection_id,
+                    xsh_ssh::SessionVersion {
+                        id,
+                        updated_at: version.updated_at + std::time::Duration::from_secs(1)
+                    },
+                    "fixture",
+                    "127.0.0.1",
+                    port,
+                    &known.fingerprint
+                )
+                .await
+                .is_none()
+            );
+            let lookup = |user| {
+                ssh.authenticated_transport(
+                    terminal.connection_id,
+                    version,
+                    user,
+                    "127.0.0.1",
+                    port,
+                    &known.fingerprint,
+                )
+            };
+            assert!(lookup("other-user").await.is_none());
+            let sftp = xsh_sftp::SftpManager::new();
+            let files = sftp
+                .connect_shared(
+                    id,
+                    "127.0.0.1",
+                    port,
+                    &known.fingerprint,
+                    lookup("fixture").await.unwrap(),
+                )
+                .await
+                .unwrap();
+            ssh.disconnect(terminal.connection_id).await.unwrap();
+            while !matches!(
+                terminal.events.recv().await.unwrap(),
+                TerminalEvent::StateChanged(ConnectionState::Disconnected)
+            ) {}
+            assert_eq!(
+                sftp.canonicalize(files.connection_id, "/".into())
+                    .await
+                    .unwrap(),
+                "/"
+            );
+            sftp.disconnect(files.connection_id).await.unwrap();
+            // Closing the last subsystem can surface as EOF or an OS socket abort.
+            let _connection_closed = sshd.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+#[path = "mock_sshd/acceptance.rs"]
+mod acceptance;

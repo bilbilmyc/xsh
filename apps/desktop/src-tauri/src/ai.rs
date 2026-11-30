@@ -953,6 +953,7 @@ mod tests {
             },
             xsh_domain::AuthenticationMethod::PrivateKey {
                 private_key_path: PathBuf::from("key"),
+                certificate_path: None,
                 passphrase_ref: Some(reference.clone()),
             },
         ] {

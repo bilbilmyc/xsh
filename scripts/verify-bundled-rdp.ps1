@@ -1,8 +1,30 @@
 param(
-  [string]$LibraryPath = 'target\release\xsh-rdp-native.dll'
+  [string]$LibraryPath = 'target\release\xsh-rdp-native.dll',
+  [ValidateSet('x64', 'arm64')]
+  [string]$ExpectedArchitecture
 )
 $ErrorActionPreference = 'Stop'
 $SourceLibrary = (Resolve-Path -LiteralPath $LibraryPath).Path
+if ($ExpectedArchitecture) {
+  $expectedMachine = @{ x64 = 0x8664; arm64 = 0xAA64 }[$ExpectedArchitecture]
+  $desktopPath = Join-Path (Split-Path -Parent $SourceLibrary) 'desktop.exe'
+  foreach ($imagePath in @($desktopPath, $SourceLibrary)) {
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($imagePath))
+    try {
+      if ($reader.ReadUInt16() -ne 0x5A4D) { throw "Missing DOS header in $imagePath" }
+      $reader.BaseStream.Position = 0x3C
+      $reader.BaseStream.Position = $reader.ReadUInt32()
+      if ($reader.ReadUInt32() -ne 0x4550) { throw "Missing PE signature in $imagePath" }
+      $machine = $reader.ReadUInt16()
+      if ($machine -ne $expectedMachine) {
+        throw ('Expected {0}, found PE machine 0x{1:X4} in {2}' -f $ExpectedArchitecture, $machine, $imagePath)
+      }
+    } finally {
+      $reader.Dispose()
+    }
+  }
+  Write-Host "PASS: desktop.exe and xsh-rdp-native.dll are $ExpectedArchitecture"
+}
 $ProbeDirectory = Join-Path ([IO.Path]::GetTempPath()) ("xsh-rdp-bundle-" + [Guid]::NewGuid().ToString('N'))
 $ProbeDirectory = [IO.Path]::GetFullPath($ProbeDirectory)
 $TemporaryRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'

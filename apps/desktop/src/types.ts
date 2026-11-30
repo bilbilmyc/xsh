@@ -15,12 +15,14 @@ export type AuthenticationMethod =
   | {
       type: "privateKey";
       privateKeyPath: string;
+      certificatePath?: string | null;
       passphraseRef: string | null;
     }
   | { type: "keyboardInteractive"; credentialRef: string | null }
   | { type: "agent"; identityFingerprint: string | null };
 
 export interface TerminalProfile {
+  tmuxSession?: string | null;
   terminalType: string;
   encoding: string;
   scrollbackLines: number;
@@ -50,6 +52,11 @@ export interface TerminalKeyMapping {
   enabled: boolean;
 }
 
+export interface SshConfigPreview {
+  entries: SshConfigEntry[];
+  warnings: string[];
+}
+
 export interface SshConfigEntry {
   alias: string;
   hostname: string;
@@ -59,6 +66,9 @@ export interface SshConfigEntry {
   identityFiles: string[];
   proxyJump: string | null;
   sourcePath: string;
+  configuredJumpIdentityFile: string | null;
+  proxyRoute: Array<{ host: string; port: number; username: string | null; identityFile: string | null }>;
+  routeError: string | null;
 }
 
 export interface SshAgentKey {
@@ -66,6 +76,9 @@ export interface SshAgentKey {
   algorithm: string;
   comment: string;
   certificate: boolean;
+  principals: string[];
+  validBefore: string | null;
+  selectionId: string;
 }
 
 export interface SshKeyDefaults {
@@ -175,13 +188,18 @@ export interface SftpTransferPolicy {
 // Terminal output bytes no longer travel through this JSON event type: the
 // backend sends them as raw binary over the IPC channel, so the webview
 // receives an ArrayBuffer instead (see `TerminalEvent | ArrayBuffer`).
+export interface AuthChallenge {
+  challengeId: string;
+  endpoint: string;
+  name: string;
+  instructions: string;
+  prompts: Array<{ prompt: string; echo: boolean }>;
+}
+
 export type TerminalEvent =  | { type: "stateChanged"; payload: ConnectionState }
   | {
       type: "authChallenge";
-      payload: {
-        challengeId: string;
-        prompts: Array<{ prompt: string; echo: boolean }>;
-      };
+      payload: AuthChallenge;
     }
   | {
       type: "hostKeyUnknown";

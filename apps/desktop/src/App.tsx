@@ -52,7 +52,7 @@ import { colorDialog, confirmDialog, isDialogOpen, promptDialog, DialogHost } fr
 import { GroupEditorModal } from "./components/GroupEditorModal";
 import { QuickCommandBar } from "./components/QuickCommandBar";
 import type { SessionBatchUpdates } from "./components/SessionBatchEditorModal";
-import { PasswordPromptModal } from "./components/PasswordPromptModal";
+import { mergeRestoredWorkspaces } from "./session-migration";
 import { SessionSidebar, type SessionActivitySummary } from "./components/SessionSidebar";
 import type { TerminalCommandRequest } from "./components/TerminalPane";
 import { loadCommandLibrary, saveCommandLibrary, type CommandSnippet } from "./command-library";
@@ -65,10 +65,11 @@ import {
   type WorkspacePaneLayout,
   type WorkspaceSnapshot,
 } from "./workspace-state";
-import { defaultTerminalProfile, type ForwardProfile, type RemoteDesktopProfile, type SavedSession, type SessionDraft, type SessionGroup, type SessionGroupDraft, type SshConfigEntry, type SshDiagnosticReport } from "./types";
+import { defaultTerminalProfile, type ForwardProfile, type RemoteDesktopProfile, type SavedSession, type SessionDraft, type SessionGroup, type SessionGroupDraft, type SshConfigEntry, type SshConfigPreview, type SshDiagnosticReport } from "./types";
 import "./App.css";
 import "./workbench.css";
 
+const SessionMigrationDialog = lazy(() => import("./components/SessionMigrationDialog").then(module => ({ default: module.SessionMigrationDialog })));
 const WorkspacePalette = lazy(() => import("./components/WorkspacePalette").then(m => ({ default: m.WorkspacePalette })));
 const HostResourcePanel = lazy(() => import("./components/HostResourcePanel").then(m => ({ default: m.HostResourcePanel })));
 const TerminalPane = lazy(() =>
@@ -493,7 +494,7 @@ function App() {
   };
   const openGuide = (topic: BeginnerGuideTopic = "connect") => { setGuideTopic(topic); setGuideVisible(true); };
   const [sshConfigVisible, setSshConfigVisible] = useState(false);
-  const [sshConfigEntries, setSshConfigEntries] = useState<SshConfigEntry[]>([]);
+  const [sshConfigPreview, setSshConfigPreview] = useState<SshConfigPreview>({ entries: [], warnings: [] });
   const [sshConfigLoading, setSshConfigLoading] = useState(false);
   const [paletteVisible, setPaletteVisible] = useState(false);
   const [commandCenterVisible, setCommandCenterVisible] = useState(false);
@@ -856,7 +857,7 @@ function App() {
       setToast(commandExecutionUnavailableReason);
       return;
     }
-    const requests = targets.map((tab) => [tab.id, { id: crypto.randomUUID(), text, targetTabId: tab.id }] as const);
+    const requests = targets.map((tab) => [tab.id, { id: crypto.randomUUID(), connectionId: connectionIdsRef.current[tab.id] ?? null, text, targetTabId: tab.id }] as const);
     setPendingTerminalCommands((current) => Object.fromEntries([
       ...Object.entries(current),
       ...requests,
@@ -903,6 +904,13 @@ function App() {
   const handleExecutionsChange = useCallback((tabId: string, records: readonly TerminalExecution[]) => {
     if (!tabsRef.current.some((tab) => tab.id === tabId)) return;
     setTerminalExecutions((previous) => ({ ...previous, [tabId]: mergeTerminalExecutions(previous[tabId] ?? [], records) }));
+    setBatchCommandRun(current => {
+      const result = current?.results[tabId];
+      if (!current || !result) return current;
+      const execution = records.find(record => record.id === `${current.id}:${tabId}`);
+      if (!execution || result.execution === execution) return current;
+      return { ...current, results: { ...current.results, [tabId]: { ...result, execution } } };
+    });
   }, []);
   const handleDirectoryChange = useCallback((tabId: string, connectionId: string | null, directory: string | null) => {
     if (!tabsRef.current.some((tab) => tab.id === tabId) || (connectionId && connectionIdsRef.current[tabId] !== connectionId)) return;
@@ -990,17 +998,19 @@ function App() {
       id: runId,
       command,
       startedAt: Date.now(),
-      results: Object.fromEntries(targets.map((tab) => [tab.id, { status: "pending" as const }])),
+      results: Object.fromEntries(targets.map(tab => [tab.id, {
+        status: "pending" as const,
+        target: { tabId: tab.id, name: getTabLabel(tab), address: `${tab.session.host}:${tab.session.port}`, connected: true },
+      }])),
     });
-    setPendingTerminalCommands((current) => Object.fromEntries([
-      ...Object.entries(current),
-      ...targets.map((tab) => [tab.id, {
-        id: crypto.randomUUID(),
+    const requests = targets.map((tab) => [tab.id, {
+        id: `${runId}:${tab.id}`,
+        connectionId: connectionIdsRef.current[tab.id] ?? null,
         text: command,
         batchRunId: runId,
         targetTabId: tab.id,
-      }] as const),
-    ]));
+    }] as const);
+    setPendingTerminalCommands((current) => Object.fromEntries([...Object.entries(current), ...requests]));
     setToast(`正在向 ${targets.length} 个会话发送批量命令。`);
   }, []);
 
@@ -1016,9 +1026,7 @@ function App() {
           ...current,
           results: {
             ...current.results,
-            [targetTabId]: result.ok
-              ? { status: "sent" }
-              : { status: "failed", error: result.error ?? "未知错误" },
+            [targetTabId]: { ...current.results[targetTabId], status: result.ok ? "sent" : "failed", error: result.error },
           },
         };
       });
@@ -1594,8 +1602,9 @@ function App() {
   const refreshSshConfig = async () => {
     setSshConfigLoading(true);
     try {
-      setSshConfigEntries(await api.listSshConfigEntries());
+      setSshConfigPreview(await api.listSshConfigEntries());
     } catch (error) {
+      setSshConfigPreview({ entries: [], warnings: [] });
       setToast(`读取 SSH 配置失败：${String(error)}`);
     } finally {
       setSshConfigLoading(false);
@@ -1627,7 +1636,9 @@ function App() {
         username: entry.username,
         proxyJump: entry.proxyJump,
         proxyJumpUsername: null,
-        proxyJumpAuthentication: null,
+        proxyJumpAuthentication: entry.configuredJumpIdentityFile ? {
+          type: "privateKey", privateKeyPath: entry.configuredJumpIdentityFile, passphraseRef: null,
+        } : null,
         authentication,
         terminal: existing?.terminal ?? defaultTerminalProfile(),
         initialDirectory: existing?.initialDirectory ?? null,
@@ -1689,27 +1700,34 @@ function App() {
     setSessionFileDialog({ mode: "import", path: sourcePath });
   };
 
-  const submitSessionFileDialog = async (password: string) => {
-    if (!sessionFileDialog) return;
-    setSessionFileBusy(true);
-    try {
-      if (sessionFileDialog.mode === "export") {
-        await api.exportSessions(sessionFileDialog.path, password, false);
-        setToast("会话和关联凭据已加密导出。请妥善保存文件密码，导入到其他设备时需要输入同一密码。");
-      } else {
-        const summary = await api.importSessions(sessionFileDialog.path, password);
-        await refresh();
-        const credentialHint = summary.credentialsImported > 0
-          ? `同时恢复 ${summary.credentialsImported} 条登录凭据${summary.credentialsOverwritten > 0 ? `，覆盖 ${summary.credentialsOverwritten} 条已有凭据` : ""}。`
-          : "文件中没有关联的登录凭据。";
-        setToast(`已导入 ${summary.groupsCreated} 个目录和 ${summary.sessionsCreated} 个会话。${credentialHint}`);
-      }
-      setSessionFileDialog(null);
-    } catch (error) {
-      setToast(`${sessionFileDialog.mode === "export" ? "导出" : "导入"}失败：${String(error)}`);
-    } finally {
-      setSessionFileBusy(false);
+  const restoreImportedSettings = useCallback(async () => {
+    const pending = await api.pendingSessionRestores();
+    for (const [id, extras] of pending ?? []) {
+      if (extras.workspaces) mergeRestoredWorkspaces(extras.workspaces);
+      if (extras.display) setPreferences(savePreferences({ ...loadPreferences(), ...extras.display }));
+      await api.finishSessionRestore(id);
     }
+  }, []);
+
+  useEffect(() => {
+    if ("__TAURI_INTERNALS__" in window) {
+      void restoreImportedSettings().catch(error => setToast(`待恢复的本地设置：${String(error)}`));
+    }
+  }, [restoreImportedSettings]);
+
+  const finishSessionFile = async (message: string) => {
+    const imported = sessionFileDialog?.mode === "import";
+    setSessionFileDialog(null);
+    if (imported) {
+      try {
+        await refresh();
+        await restoreImportedSettings();
+      } catch (error) {
+        setToast(`${message}刷新或恢复本地设置失败，重启后将重试：${String(error)}`);
+        return;
+      }
+    }
+    setToast(message);
   };
 
   // Rebuilt every render so it always sees the current tabs and overlays; the
@@ -1848,7 +1866,7 @@ function App() {
       if (event.key !== "Escape") return;
       if (isDialogOpen()) return;
       if (tabContextMenu) setTabContextMenu(null);
-      else if (sessionFileDialog) setSessionFileDialog(null);
+      else if (sessionFileDialog && !sessionFileBusy) setSessionFileDialog(null);
       else if (diagnosticSession) setDiagnosticSession(null);
       else if (groupEditor) setGroupEditor(null);
       else if (batchEditorSessions.length > 0) setBatchEditorSessions([]);
@@ -2292,6 +2310,7 @@ function App() {
             {sftpVisible && activeTab && activeTab.session.kind !== "remoteDesktop" && (
               <Suspense fallback={<div className="panel-message">正在加载 SFTP…</div>}>
                 <SftpPanel key={`${activeTab.session.id}:${activeTab.session.username}@${activeTab.session.host}:${activeTab.session.port}`} session={activeTab.session}
+                  terminalConnectionId={activeTab.state === "connected" ? connectionIds[activeTab.id] : null}
                   locationRequest={remoteLocationRequest?.sessionId === activeTab.session.id ? remoteLocationRequest : null}
                   terminalDirectory={terminalDirectories[activeTab.id]?.connectionId === connectionIds[activeTab.id] ? terminalDirectories[activeTab.id]?.path : null}
                   onOpenTerminalDirectory={(path) => {
@@ -2491,7 +2510,8 @@ function App() {
 
       {sshConfigVisible && (
         <SshConfigModal
-          entries={sshConfigEntries}
+          entries={sshConfigPreview.entries}
+          warnings={sshConfigPreview.warnings}
           loading={sshConfigLoading}
           onClose={() => setSshConfigVisible(false)}
           onRefresh={() => void refreshSshConfig()}
@@ -2529,16 +2549,12 @@ function App() {
         onOpenSettings={openSettings} onManageQuickCommands={() => setQuickCommandsManageRequested((current) => current + 1)}
         onImportSessions={() => void importSessions()} />}
 
-      {sessionFileDialog && (
-        <PasswordPromptModal
-          mode={sessionFileDialog.mode}
-          title={sessionFileDialog.mode === "export" ? "导出加密会话" : "导入加密会话"}
-          description="会话文件使用密码加密，记事本等工具无法直接读取其中的 JSON。"
-          busy={sessionFileBusy}
-          onSubmit={(password) => void submitSessionFileDialog(password)}
-          onClose={() => !sessionFileBusy && setSessionFileDialog(null)}
-        />
-      )}
+      {sessionFileDialog && <Suspense fallback={null}>
+        <SessionMigrationDialog mode={sessionFileDialog.mode} path={sessionFileDialog.path}
+          preferences={preferences} busy={sessionFileBusy} setBusy={setSessionFileBusy}
+          onComplete={message => void finishSessionFile(message)}
+          onClose={() => !sessionFileBusy && setSessionFileDialog(null)} />
+      </Suspense>}
 
       {transferManagerVisible && (
         <TransferManagerModal initialFilter={transferManagerFilter} onClose={() => setTransferManagerVisible(false)} onToast={setToast} onLocateRemote={(transfer) => {

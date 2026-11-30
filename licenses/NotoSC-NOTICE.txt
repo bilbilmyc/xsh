@@ -1,0 +1,16 @@
+Noto Sans SC and Noto Serif SC
+
+XSH bundles the full variable fonts from Google Fonts as local WOFF2 files.
+The font files retain their upstream copyright and license metadata.
+
+Noto Sans SC
+Copyright 2014–2021 Adobe, with Reserved Font Name 'Source'.
+https://github.com/google/fonts/tree/5026800714d07231937d92eb4cceabf06e05d74e/ofl/notosanssc
+Source file NotoSansSC[wght].ttf, Git blob fb0637bafbcd804fe32152370a1225990745b4bc
+License text in NotoSansSC-OFL.txt
+
+Noto Serif SC
+Copyright 2017–2024 Adobe.
+https://github.com/google/fonts/tree/5026800714d07231937d92eb4cceabf06e05d74e/ofl/notoserifsc
+Source file NotoSerifSC[wght].ttf, Git blob eab063faf229160a52d3760f5555150e4eb9e5bf
+License text in NotoSerifSC-OFL.txt

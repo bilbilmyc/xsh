@@ -1,6 +1,6 @@
 import type { SftpTransferPolicy } from "./types";
 import { getTheme, getThemeTokens, isAppTheme, isTerminalTheme, resolveAppTheme, type ThemePreference, type TerminalTheme } from "./themes.ts";
-import { DEFAULT_TERMINAL_FONT_FAMILY } from "./terminal-fonts.ts";
+import { DEFAULT_TERMINAL_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, resolveTerminalFontFamily, SYSTEM_TERMINAL_FONT_FAMILY } from "./terminal-fonts.ts";
 
 export type { AppTheme } from "./themes.ts";
 export type AccentColor = "cyan" | "blue" | "green" | "orange" | "purple";
@@ -41,7 +41,6 @@ const SFTP_MAX_CONCURRENCY = 32;
 const SFTP_MIN_LIMIT_BYTES_PER_SECOND = 1024;
 const SFTP_MAX_LIMIT_BYTES_PER_SECOND = 1024 * 1024 * 1024;
 const LEGACY_DEFAULT_TERMINAL_FONT_FAMILY = '"SFMono-Regular", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace';
-const LEGACY_MONACO_DEFAULT_TERMINAL_FONT_FAMILY = '"Monaco", "SFMono-Regular", Menlo, Consolas, monospace';
 const LEGACY_DEFAULT_TERMINAL_LINE_HEIGHT = 1.22;
 const LEGACY_DEFAULT_TERMINAL_FONT_SIZE = 14;
 // v1.17 shipped a 15px UI baseline and 700-weight terminal bold; the defaults
@@ -53,7 +52,7 @@ const LEGACY_DEFAULT_TERMINAL_FONT_WEIGHT_BOLD = 700;
 export const defaultPreferences: AppPreferences = {
   theme: "black",
   accent: "cyan",
-  uiFontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Microsoft YaHei", sans-serif',
+  uiFontFamily: DEFAULT_UI_FONT_FAMILY,
   uiFontSize: 14,
   terminalTheme: "xsh-dark",
   terminalFontFamily: DEFAULT_TERMINAL_FONT_FAMILY,
@@ -80,7 +79,8 @@ export function loadPreferences(): AppPreferences {
     if (!stored) return defaultPreferences;
     const parsed = JSON.parse(stored) as Partial<AppPreferences>;
     const merged = { ...defaultPreferences, ...parsed };
-    if (parsed.uiFontFamily === LEGACY_DEFAULT_UI_FONT_FAMILY) {
+    const legacyTerminalAppearance = parsed.terminalTheme === undefined;
+    if (legacyTerminalAppearance && parsed.uiFontFamily === LEGACY_DEFAULT_UI_FONT_FAMILY) {
       merged.uiFontFamily = defaultPreferences.uiFontFamily;
     }
     const hasFontWeightPreferences =
@@ -89,16 +89,14 @@ export function loadPreferences(): AppPreferences {
       parsed.terminalFontFamily === LEGACY_DEFAULT_TERMINAL_FONT_FAMILY
       || parsed.terminalLineHeight === LEGACY_DEFAULT_TERMINAL_LINE_HEIGHT;
     const hasDenseReadabilityDefaults =
-      parsed.terminalFontFamily === defaultPreferences.terminalFontFamily
+      parsed.terminalFontFamily === SYSTEM_TERMINAL_FONT_FAMILY
       && parsed.terminalFontSize === LEGACY_DEFAULT_TERMINAL_FONT_SIZE
       && parsed.terminalLineHeight === 1
       && (parsed.terminalFontWeight === undefined || parsed.terminalFontWeight === defaultPreferences.terminalFontWeight)
       && (parsed.terminalFontWeightBold === undefined || parsed.terminalFontWeightBold === defaultPreferences.terminalFontWeightBold);
     // New saves include terminalTheme, so explicit font/weight choices must
     // never be mistaken for untouched defaults from older releases.
-    const legacyTerminalAppearance = parsed.terminalTheme === undefined;
-    if (legacyTerminalAppearance && (parsed.terminalFontFamily === LEGACY_DEFAULT_TERMINAL_FONT_FAMILY
-      || parsed.terminalFontFamily === LEGACY_MONACO_DEFAULT_TERMINAL_FONT_FAMILY)) {
+    if (legacyTerminalAppearance && parsed.terminalFontFamily === LEGACY_DEFAULT_TERMINAL_FONT_FAMILY) {
       merged.terminalFontFamily = defaultPreferences.terminalFontFamily;
     }
     if (parsed.terminalLineHeight === LEGACY_DEFAULT_TERMINAL_LINE_HEIGHT) {
@@ -115,7 +113,7 @@ export function loadPreferences(): AppPreferences {
     }
     // Same policy for the slimmer UI defaults: only migrate stored values that
     // still equal the old defaults, so explicit choices survive upgrades.
-    if (parsed.uiFontSize === LEGACY_DEFAULT_UI_FONT_SIZE) {
+    if (legacyTerminalAppearance && parsed.uiFontSize === LEGACY_DEFAULT_UI_FONT_SIZE) {
       merged.uiFontSize = defaultPreferences.uiFontSize;
     }
     if (legacyTerminalAppearance && parsed.terminalFontWeightBold === LEGACY_DEFAULT_TERMINAL_FONT_WEIGHT_BOLD
@@ -147,6 +145,7 @@ export function applyPreferences(preferences: AppPreferences, effectiveTheme = r
     root.style.setProperty(property, value);
   }
   root.style.setProperty("--ui-font-family", preferences.uiFontFamily);
+  root.style.setProperty("--mono-font", resolveTerminalFontFamily(preferences.terminalFontFamily));
   root.style.setProperty("--ui-font-size", `${preferences.uiFontSize}px`);
   root.style.setProperty("--ui-font-adjust", `${preferences.uiFontSize - UI_FONT_BASELINE}px`);
 }

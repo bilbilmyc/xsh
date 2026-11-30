@@ -9,6 +9,7 @@ import {
   toSftpTransferPolicy,
 } from "../apps/desktop/src/preferences.ts";
 import { getTheme, getThemeTokens, resolveTerminalTheme, TERMINAL_THEMES, THEME_IDS } from "../apps/desktop/src/themes.ts";
+import { resolveTerminalFontFamily, TERMINAL_FONTS } from "../apps/desktop/src/terminal-fonts.ts";
 
 afterEach(() => {
   delete (globalThis as { document?: unknown }).document;
@@ -89,6 +90,60 @@ test("upgrades the default UI font stack without replacing a custom font", () =>
   assert.equal(loadPreferences().uiFontFamily, defaultPreferences.uiFontFamily);
   storage.setItem("xsh.preferences.v1", JSON.stringify({ uiFontFamily: '"Custom UI", sans-serif' }));
   assert.equal(loadPreferences().uiFontFamily, '"Custom UI", sans-serif');
+});
+
+test("bundled display and terminal fonts have independent defaults, sizes and CSS properties", () => {
+  (globalThis as { localStorage?: unknown }).localStorage = createStorage();
+  const properties = installDocument();
+  const defaults = loadPreferences();
+  assert.equal(defaults.uiFontFamily, '"XSH Noto Sans SC", sans-serif');
+  assert.equal(defaults.terminalFontFamily, '"XSH JetBrains Mono", "XSH Noto Sans SC", monospace');
+
+  const chosen = {
+    ...defaults, uiFontFamily: '"XSH Noto Serif SC", serif', uiFontSize: 15,
+    terminalFontFamily: '"XSH Source Code Pro", "XSH Noto Sans SC", monospace', terminalFontSize: 19,
+    useSessionTerminalFont: true,
+  };
+  savePreferences(chosen);
+  assert.deepEqual(loadPreferences(), chosen);
+  assert.equal(properties.get("--ui-font-family"), chosen.uiFontFamily);
+  assert.equal(properties.get("--ui-font-size"), "15px");
+  assert.equal(properties.get("--mono-font"), chosen.terminalFontFamily);
+});
+
+test("already saved system fonts and independent sizes survive an upgrade", () => {
+  const stored = {
+    terminalTheme: "xsh-dark",
+    uiFontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Microsoft YaHei", sans-serif',
+    terminalFontFamily: '"Cascadia Mono", "Cascadia Code", "SFMono-Regular", "SF Mono", Menlo, Consolas, "Courier New", monospace',
+    uiFontSize: 15, terminalFontSize: 14,
+  };
+  (globalThis as { localStorage?: unknown }).localStorage = createStorage({
+    "xsh.preferences.v1": JSON.stringify(stored),
+  });
+  assert.deepEqual(loadPreferences(), { ...defaultPreferences, ...stored });
+});
+
+test("the saved Monaco preset uses local Monaco with bundled Latin and Chinese fallbacks", () => {
+  const legacy = '"Monaco", "SFMono-Regular", Menlo, Consolas, monospace';
+  const meslo = '"XSH Meslo LG S", "XSH Noto Sans SC", monospace';
+  const monaco = `"Monaco", ${meslo}`;
+  const storage = createStorage();
+  (globalThis as { localStorage?: unknown }).localStorage = storage;
+  const properties = installDocument();
+
+  assert.equal(TERMINAL_FONTS.find((font) => font.label === "Meslo LG S（内置）")?.value, meslo);
+  assert.equal(TERMINAL_FONTS.find((font) => font.label === "Monaco")?.value, monaco);
+  for (const terminalTheme of [undefined, "xsh-dark"]) {
+    storage.setItem("xsh.preferences.v1", JSON.stringify({ terminalFontFamily: legacy, terminalTheme }));
+    const loaded = loadPreferences();
+    assert.equal(resolveTerminalFontFamily(loaded.terminalFontFamily), monaco);
+    applyPreferences(loaded);
+    assert.equal(properties.get("--mono-font"), monaco);
+  }
+  for (const family of [meslo, monaco, '"Monaco", Courier, monospace', "Menlo, Monaco, monospace"]) {
+    assert.equal(resolveTerminalFontFamily(family), family);
+  }
 });
 
 test("normalizes unlimited and bounded aggregate bandwidth values", () => {

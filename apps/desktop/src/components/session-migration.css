@@ -1,0 +1,10 @@
+.migration-dialog { display: flex; flex-direction: column; width: min(700px, calc(100vw - 48px)); max-height: calc(100vh - 48px); }
+.migration-dialog .backup-dialog-body { overflow: auto; min-height: 0; }
+.migration-dialog p { margin: 0; }
+.migration-dialog fieldset { min-width: 0; margin: 0; border: 1px solid var(--line); }
+.migration-dialog fieldset p, .migration-checks span { color: var(--muted); }
+.migration-checks { display: grid; gap: 8px; padding: 0; margin: 0; list-style: none; }
+.migration-checks li { display: grid; gap: 2px; overflow-wrap: anywhere; }
+.migration-binding { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 5px 12px; margin: 10px 0; }
+.migration-binding code, .migration-binding span { overflow-wrap: anywhere; }
+.migration-binding span, .migration-binding select { grid-column: 1 / -1; }

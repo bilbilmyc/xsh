@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { TERMINAL_FONTS } from "../terminal-fonts";
+import { resolveTerminalFontFamily, TERMINAL_FONTS } from "../terminal-fonts";
 
 interface TerminalFontPickerProps {
   value: string;
@@ -10,8 +10,9 @@ interface TerminalFontPickerProps {
 
 export function TerminalFontPicker({ value, onChange, allowInherit = false, className = "" }: TerminalFontPickerProps) {
   const [customValue, setCustomValue] = useState<string | null>(null);
-  const isPreset = TERMINAL_FONTS.some((font) => font.value === value) || (allowInherit && value === "");
-  const selection = customValue === value || !isPreset ? "custom" : value;
+  const family = resolveTerminalFontFamily(value);
+  const isPreset = TERMINAL_FONTS.some((font) => font.value === family) || (allowInherit && family === "");
+  const selection = customValue === value || !isPreset ? "custom" : family;
 
   return (
     <div className={`field ${className}`}>
@@ -33,7 +34,7 @@ export function TerminalFontPicker({ value, onChange, allowInherit = false, clas
           <input value={value} onChange={(event) => { setCustomValue(event.target.value); onChange(event.target.value); }} placeholder={'例如 "Maple Mono", Consolas, monospace'} spellCheck={false} />
         </label>
       )}
-      <small className="field-help">使用本机已安装的字体；未安装时自动回退到系统等宽字体。</small>
+      <small className="field-help">Monaco 优先使用本机字体，未安装时使用内置的 Meslo LG S。内置等宽字体搭配思源黑体显示中文。</small>
     </div>
   );
 }

@@ -1,8 +1,9 @@
 @import "./themes.css";
+@import "./assets/fonts/ui-fonts.css";
+@import "./assets/fonts/terminal-fonts.css";
 
 :root {
   color-scheme: dark;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
@@ -26,7 +27,7 @@
   --yellow: #e3b341;
   --red: #ff6b6b;
   --purple: #bc8cff;
-  --mono-font: "Cascadia Mono", "Cascadia Code", "SFMono-Regular", "SF Mono", Menlo, Consolas, "Courier New", monospace;
+  --mono-font: "XSH JetBrains Mono", "XSH Noto Sans SC", monospace;
   --titlebar-height: 34px;
   --menubar-height: 28px;
   --toolbar-height: 38px;
@@ -959,7 +960,7 @@ select {
   border-radius: 8px;
   color: #8fa5b8;
   background: #111c26;
-  font-family: "SFMono-Regular", "Cascadia Code", Consolas, monospace; font-size: var(--font-2xs); line-height: 1.25;
+  font-family: var(--mono-font); font-size: var(--font-2xs); line-height: 1.25;
 }
 
 .credential-saved-badge {
@@ -1340,7 +1341,11 @@ select {
 }
 
 .batch-command-result small { color: var(--muted); text-align: right; }
-.batch-command-result.sent small { color: var(--green); }
+.batch-command-result { flex-wrap: wrap; }
+.batch-command-result details { flex-basis: 100%; min-width: 0; }
+.batch-command-result details pre { max-height: 9em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.batch-command-result[data-exit] small { color: var(--red); }
+.batch-command-result[data-exit="0"] small { color: var(--green); }
 .batch-command-result.failed small { color: var(--red); }
 .batch-command-result.pending small { color: var(--yellow); }
 
@@ -1895,7 +1900,7 @@ select {
   color: var(--accent-strong);
   background: #101923;
   box-shadow: 0 15px 42px rgba(0, 0, 0, 0.3);
-  font-family: "SFMono-Regular", Consolas, monospace;
+  font-family: var(--mono-font);
   font-size: 21px;
   font-weight: 600;
 }
@@ -1973,7 +1978,7 @@ kbd {
   color: #8293a4;
   background: #111923;
   box-shadow: 0 1px 0 #05080b;
-  font-family: "SFMono-Regular", Consolas, monospace; font-size: var(--font-2xs);
+  font-family: var(--mono-font); font-size: var(--font-2xs);
 }
 
 .sftp-panel {
@@ -2041,7 +2046,7 @@ kbd {
   flex: 1;
   height: 27px;
   padding: 0 7px;
-  font: 12px "SFMono-Regular", Consolas, monospace;
+  font: 12px var(--mono-font);
 }
 
 .sftp-selection-summary {
@@ -2108,7 +2113,7 @@ kbd {
   min-width: 0;
   overflow: hidden;
   color: var(--muted);
-  font-family: "SFMono-Regular", Consolas, monospace; font-size: var(--font-2xs);
+  font-family: var(--mono-font); font-size: var(--font-2xs);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -2242,7 +2247,7 @@ kbd {
 
 .remote-entry-size {
   color: #718596;
-  font: 11.5px "SFMono-Regular", Consolas, monospace;
+  font: 11.5px var(--mono-font);
 }
 
 .panel-error {
@@ -2714,7 +2719,7 @@ kbd {
 .remote-path input {
   height: 27px;
   padding: 0 8px;
-  font: 12px "SFMono-Regular", Consolas, monospace;
+  font: 12px var(--mono-font);
 }
 
 .sftp-toolbar button:disabled,
@@ -2991,7 +2996,7 @@ kbd {
   display: block;
   margin-top: 4px;
   color: #637686;
-  font-family: "SFMono-Regular", Consolas, monospace; font-size: var(--font-2xs);
+  font-family: var(--mono-font); font-size: var(--font-2xs);
 }
 
 .known-host-fingerprint {
@@ -3007,7 +3012,7 @@ kbd {
   border-radius: 4px;
   color: #9bc7d2;
   background: #091016;
-  font: 9.5px "SFMono-Regular", Consolas, monospace;
+  font: 9.5px var(--mono-font);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -3061,7 +3066,7 @@ kbd {
 
 /* Appearance preferences and high-DPI readability. */
 :root {
-  --ui-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --ui-font-family: "XSH Noto Sans SC", sans-serif;
   --ui-font-size: 14px;
   --ui-font-adjust: 0px;
   /* Typography guardrails: readable first, emphasis through weight before size. */
@@ -3405,7 +3410,7 @@ body {
 .settings-form-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 0.8fr); gap: 15px; }
 .settings-range-grid { margin-top: 18px; }
 .range-field > span { display: flex; justify-content: space-between; }
-.range-field output { color: var(--accent-strong); font: 600 12px "SFMono-Regular", Consolas, monospace; }
+.range-field output { color: var(--accent-strong); font: 600 12px var(--mono-font); }
 .range-field input[type="range"] { height: 32px; padding: 0; border: 0; box-shadow: none; accent-color: var(--accent); background: transparent; }
 
 .transfer-concurrency-grid { align-items: start; }
@@ -3502,7 +3507,7 @@ body {
   border-radius: 4px;
   color: #8ba0b1;
   background: #0b1219;
-  font: 600 10px "SFMono-Regular", Consolas, monospace;
+  font: 600 10px var(--mono-font);
 }
 
 .command-center-body { min-height: 0; display: grid; grid-template-columns: minmax(300px, 0.85fr) minmax(0, 1.4fr); }
@@ -3514,7 +3519,7 @@ body {
 .command-new-button { flex: none; height: 34px; padding: 0 10px; }
 .command-filter-row { height: 43px; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 0 13px; border-bottom: 1px solid var(--line-soft); color: #708497; font-size: var(--font-xs); }
 .command-filter-row select { min-width: 0; height: 27px; padding: 0 7px; font-size: var(--font-xs); }
-.command-filter-row small { color: #597080; font: 500 10px "SFMono-Regular", Consolas, monospace; }
+.command-filter-row small { color: #597080; font: 500 10px var(--mono-font); }
 .command-list { min-height: 0; overflow-y: auto; padding: 7px; }
 .command-list-item { width: 100%; display: grid; gap: 3px; padding: 10px; border: 1px solid transparent; border-radius: 7px; cursor: pointer; color: #7f92a1; background: transparent; text-align: left; }
 .command-list-item:hover { border-color: #263d4d; background: #13202b; }
@@ -3527,13 +3532,13 @@ body {
 
 .command-detail-pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; padding: 24px; overflow-y: auto; background: radial-gradient(circle at top right, rgba(38, 127, 153, 0.09), transparent 32%), #111a24; }
 .command-detail-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
-.command-eyebrow { color: var(--accent-strong); font: 700 10px "SFMono-Regular", Consolas, monospace; letter-spacing: 0.08em; text-transform: uppercase; }
+.command-eyebrow { color: var(--accent-strong); font: 700 10px var(--mono-font); letter-spacing: 0.08em; text-transform: uppercase; }
 .command-detail-header h3 { margin: 5px 0 5px; color: #e6eef3; font-size: 21px; letter-spacing: -0.02em; }
 .command-detail-header p { max-width: 560px; margin: 0; color: #8295a4; font-size: var(--font-sm); line-height: 1.55; }
 .favorite-active { color: #edc45e; background: rgba(227, 179, 65, 0.11); }
 .command-tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 16px 0 12px; }
-.command-tags span { padding: 3px 7px; border: 1px solid #294253; border-radius: 99px; color: #83a6b6; background: rgba(19, 47, 62, 0.42); font: 500 10px "SFMono-Regular", Consolas, monospace; }
-.command-preview { min-height: 164px; max-height: 260px; margin: 0; padding: 16px; overflow: auto; border: 1px solid #213948; border-radius: 8px; color: #d7e4e9; background: #091018; font: 12px/1.65 "SFMono-Regular", Consolas, "Liberation Mono", monospace; white-space: pre-wrap; }
+.command-tags span { padding: 3px 7px; border: 1px solid #294253; border-radius: 99px; color: #83a6b6; background: rgba(19, 47, 62, 0.42); font: 500 10px var(--mono-font); }
+.command-preview { min-height: 164px; max-height: 260px; margin: 0; padding: 16px; overflow: auto; border: 1px solid #213948; border-radius: 8px; color: #d7e4e9; background: #091018; font: 12px/1.65 var(--mono-font); white-space: pre-wrap; }
 .command-safety-note { display: flex; align-items: center; gap: 7px; margin-top: 12px; color: #e6bd72; font-size: var(--font-xs); }
 .command-execution-target { display: flex; align-items: baseline; justify-content: space-between; gap: 18px; margin-top: auto; padding-top: 22px; color: #718696; font-size: var(--font-xs); }
 .command-execution-target strong { overflow: hidden; color: #b6ced9; font-size: var(--font-sm); text-align: right; text-overflow: ellipsis; white-space: nowrap; }
@@ -3551,7 +3556,7 @@ body {
 .command-editor-heading h3 { margin: 1px 0 5px; color: #e5edf2; font-size: 17px; }
 .command-editor-heading p { margin: 0; color: #7d92a1; font-size: var(--font-xs); line-height: 1.5; }
 .command-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; }
-.command-textarea { min-height: 190px; resize: vertical; padding: 10px; color: #d8e6eb; font: 12px/1.55 "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
+.command-textarea { min-height: 190px; resize: vertical; padding: 10px; color: #d8e6eb; font: 12px/1.55 var(--mono-font); }
 .command-confirm-row { width: fit-content; margin-top: 13px; }
 .command-editor-footer { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-top: 20px; padding-top: 15px; border-top: 1px solid var(--line); }
 .command-editor-footer > span { display: flex; align-items: center; gap: 6px; color: #8094a2; font-size: var(--font-xs); }
@@ -3626,7 +3631,7 @@ body {
   white-space: nowrap;
 }
 .quick-command-button:hover { border-color: var(--accent); color: #e1f0f4; background: #19313e; }
-.quick-command-button kbd { min-width: 15px; padding: 0 3px; border: 1px solid #3c5a69; border-radius: 3px; color: #9bcbd5; background: #0e1a23; font: 11px "SFMono-Regular", Consolas, monospace; text-align: center; }
+.quick-command-button kbd { min-width: 15px; padding: 0 3px; border: 1px solid #3c5a69; border-radius: 3px; color: #9bcbd5; background: #0e1a23; font: 11px var(--mono-font); text-align: center; }
 .quick-command-button.unavailable { opacity: 0.58; }
 .quick-command-collapse { width: 26px; height: 26px; flex: none; display: grid; place-items: center; border: 1px solid transparent; border-radius: 4px; cursor: pointer; color: #718796; background: transparent; }
 .quick-command-collapse:hover { border-color: #2c4656; color: #b8ced8; background: #152530; }
@@ -3644,11 +3649,11 @@ body {
   box-shadow: 0 24px 78px rgba(0, 0, 0, 0.65);
 }
 .quick-command-editor-body { padding: 18px; }
-.quick-command-textarea { min-height: 145px; resize: vertical; padding: 10px; color: #dce8ed; font: 12px/1.55 "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
+.quick-command-textarea { min-height: 145px; resize: vertical; padding: 10px; color: #dce8ed; font: 12px/1.55 var(--mono-font); }
 .quick-command-confirm { margin-top: 14px; }
 .quick-command-editor-footer > span { flex: 1; }
 .quick-command-escape-help { margin: 8px 0 0; color: #718796; font-size: var(--font-xs); line-height: 1.5; }
-.quick-command-escape-help code { color: #a8d8e5; font-family: "SFMono-Regular", Consolas, monospace; }
+.quick-command-escape-help code { color: #a8d8e5; font-family: var(--mono-font); }
 
 
 /* SSH config import */
@@ -3689,7 +3694,7 @@ body {
 .ssh-config-row-icon { display: grid; place-items: center; color: var(--accent-strong); }
 .ssh-config-row-main { min-width: 0; display: grid; gap: 3px; }
 .ssh-config-row-main strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #e0edf1; font-size: var(--font-sm); font-weight: 500; }
-.ssh-config-row-main small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #78909e; font: 11.5px "SFMono-Regular", Consolas, monospace; }
+.ssh-config-row-main small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #78909e; font: 11.5px var(--mono-font); }
 .ssh-config-row-meta { display: flex; align-items: center; gap: 8px; color: #80b5bd; font-size: var(--font-xs); white-space: nowrap; }
 .ssh-config-row-meta svg { vertical-align: -2px; }
 .ssh-config-row-meta em { padding-left: 8px; border-left: 1px solid #2b4350; color: #9d9a73; font-style: normal; }
@@ -3725,15 +3730,15 @@ body {
 .diagnostic-endpoint-title { display: flex; align-items: center; gap: 7px; color: #b8d2da; }
 .diagnostic-endpoint-title svg { color: var(--accent); }
 .diagnostic-endpoint-title strong { font-size: var(--font-xs); }
-.diagnostic-endpoint-title code { overflow: hidden; color: #88a5b1; font: 11.5px "SFMono-Regular", Consolas, monospace; text-overflow: ellipsis; white-space: nowrap; }
-.diagnostic-endpoint-title small { margin-left: auto; color: #637b87; font: 11px "SFMono-Regular", Consolas, monospace; }
+.diagnostic-endpoint-title code { overflow: hidden; color: #88a5b1; font: 11.5px var(--mono-font); text-overflow: ellipsis; white-space: nowrap; }
+.diagnostic-endpoint-title small { margin-left: auto; color: #637b87; font: 11px var(--mono-font); }
 .diagnostic-checks { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-top: 10px; }
 .diagnostic-checks > span { display: inline-flex; align-items: center; gap: 4px; padding: 3px 7px; border-radius: 4px; font-size: var(--font-xs); }
 .diagnostic-checks .ok { color: #91d9a0; background: rgba(86, 211, 100, 0.1); }
 .diagnostic-checks .bad { color: #ffaaa8; background: rgba(255, 107, 107, 0.1); }
 .diagnostic-checks .diagnostic-issue { color: #ffd38a; background: rgba(214, 146, 44, 0.12); }
-.diagnostic-addresses { max-width: 100%; overflow: hidden; color: #6f8996; font: 11px "SFMono-Regular", Consolas, monospace; text-overflow: ellipsis; white-space: nowrap; }
-.diagnostic-detail { margin-top: 8px; color: #cb9898; font: 11px/1.45 "SFMono-Regular", Consolas, monospace; word-break: break-word; }
+.diagnostic-addresses { max-width: 100%; overflow: hidden; color: #6f8996; font: 11px var(--mono-font); text-overflow: ellipsis; white-space: nowrap; }
+.diagnostic-detail { margin-top: 8px; color: #cb9898; font: 11px/1.45 var(--mono-font); word-break: break-word; }
 .diagnostic-suggestion { margin-top: 7px; color: #9ab0ba; font-size: var(--font-xs); line-height: 1.5; }
 .diagnostic-safe-note { display: flex; align-items: center; gap: 6px; margin: 13px 0 0; color: #748d98; font-size: var(--font-xs); }
 .diagnostic-safe-note svg { color: #84a8b2; }
@@ -3806,7 +3811,7 @@ body {
 .command-history-copy code {
   overflow: hidden;
   color: #dce8f2;
-  font: 12px/1.45 "SFMono-Regular", Consolas, monospace;
+  font: 12px/1.45 var(--mono-font);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -4567,7 +4572,7 @@ body.resizing-terminal-split .split-divider.horizontal * { cursor: row-resize !i
   border-radius: 6px;
   color: #dce8ed;
   background: #0d151d;
-  font: 12px/1.55 "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font: 12px/1.55 var(--mono-font);
 }
 
 .session-terminal-options {
@@ -6322,7 +6327,7 @@ body.resizing-terminal-split .split-divider.horizontal * { cursor: row-resize !i
 :root[data-theme="light"] .host-key-fingerprint code { color: #2c3a46; }
 .remote-entry-time {
   color: #718596;
-  font: 11.5px "SFMono-Regular", Consolas, monospace;
+  font: 11.5px var(--mono-font);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }

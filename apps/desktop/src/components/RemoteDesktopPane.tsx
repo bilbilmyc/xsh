@@ -1,3 +1,5 @@
+import type { AuthChallenge } from "../types";
+import { AuthChallengeForm } from "./AuthChallengeForm";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Monitor, Pencil, RefreshCw, Square } from "lucide-react";
 import { Channel } from "@tauri-apps/api/core";
@@ -37,8 +39,7 @@ export function RemoteDesktopPane({
   const [connectionId, setConnectionId] = useState<string | null>(null);
   const [currentState, setCurrentState] = useState<string>(connectionEnabled ? "connecting" : "queued");
   const [connectionError, setConnectionError] = useState<string | null>(null);
-  const [authChallenge, setAuthChallenge] = useState<{ challengeId: string; prompts: Array<{ prompt: string; echo: boolean }> } | null>(null);
-  const [authResponses, setAuthResponses] = useState<string[]>([]);
+  const [authChallenge, setAuthChallenge] = useState<AuthChallenge | null>(null);
   const [forward, setForward] = useState<ForwardInfo | null>(null);
   const [forwardHealth, setForwardHealth] = useState<ForwardHealth | null>(null);
   const [viewerBusy, setViewerBusy] = useState(false);
@@ -154,7 +155,6 @@ export function RemoteDesktopPane({
       switch (message.type) {
         case "authChallenge":
           setAuthChallenge(message.payload);
-          setAuthResponses(message.payload.prompts.map(() => ""));
           reportState("authenticating");
           break;
         case "stateChanged": {
@@ -308,7 +308,6 @@ export function RemoteDesktopPane({
     connectionChangeRef.current(null);
     setConnectionId(null);
     setAuthChallenge(null);
-    setAuthResponses([]);
     setConnectionError(null);
     setForward(null);
     setForwardHealth(null);
@@ -356,17 +355,11 @@ export function RemoteDesktopPane({
     }
   };
 
-  const submitAuth = async () => {
-    if (!connectionId || !authChallenge) return;
-    const responses = authResponses;
-    setAuthChallenge(null);
-    setAuthResponses([]);
-    try {
-      await api.terminalRespondAuth(connectionId, authChallenge.challengeId, responses);
-    } catch (caught) {
-      setConnectionError(`认证响应发送失败：${String(caught)}`);
-      reportState("failed");
-    }
+  const answerAuth = async (answers: string[] | null) => {
+    if (!authChallenge || !connectionId) throw new Error("SSH 连接尚未就绪");
+    if (answers === null) return disconnect();
+    await api.terminalRespondAuth(connectionId, authChallenge.challengeId, answers);
+    setAuthChallenge(current => current?.challengeId === authChallenge.challengeId ? null : current);
   };
 
   const displayedState = desktopEndpoint ? desktopState : currentState;
@@ -406,23 +399,8 @@ export function RemoteDesktopPane({
               ? "查看器直接连接目标地址，不经过 SSH。"
               : `远程桌面流量全部经由 ${session.username}@${session.host}${session.port === 22 ? "" : `:${session.port}`} 转发。`}</span>
           </div>
-          {authChallenge && (
-            <div className="rd-auth-form">
-              {authChallenge.prompts.map((prompt, index) => (
-                <label className="field" key={index}>
-                  <span>{prompt.prompt || "认证响应"}</span>
-                  <input
-                    type={prompt.echo ? "text" : "password"}
-                    value={authResponses[index] ?? ""}
-                    onChange={(event) => setAuthResponses((current) => current.map((value, position) => position === index ? event.target.value : value))}
-                    onKeyDown={(event) => { if (event.key === "Enter") void submitAuth(); }}
-                    autoFocus={index === 0}
-                  />
-                </label>
-              ))}
-              <button className="primary-button" onClick={() => void submitAuth()}>提交</button>
-            </div>
-          )}
+          {authChallenge && <AuthChallengeForm key={authChallenge.challengeId} challenge={authChallenge}
+            disabled={!connectionId} onAnswer={answerAuth} />}
           {connectionError && <div className="form-error" role="alert">{connectionError}</div>}
           {!authChallenge && !connectionError && (
             <p className="rd-hint">{isDirect

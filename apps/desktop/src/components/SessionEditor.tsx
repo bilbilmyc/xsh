@@ -37,7 +37,21 @@ interface SessionEditorProps {
   onDeleted: (sessionId: string) => void;
 }
 
-type AuthType = "password" | "privateKey" | "agent";
+type AuthType = AuthenticationMethod["type"];
+
+function agentKeyLabel(key: SshAgentKey): string {
+  const metadata = key.certificate ? ` · 用户证书 · ${key.principals.join(", ") || "所有主体"} · 到期 ${key.validBefore}` : "";
+  return `${key.algorithm} · ${key.certificate ? key.selectionId.replace(/^cert:/, "") : key.fingerprint}${key.comment ? " · " + key.comment : ""}${metadata}`;
+}
+
+function agentOptions(keys: SshAgentKey[], selected: string) {
+  return <>
+    <option value="">自动尝试 Agent 中的密钥</option>
+    {selected && !keys.some(key => key.selectionId === selected) &&
+      <option value={selected}>已保存的身份 · {selected}</option>}
+    {keys.map(key => <option key={key.selectionId} value={key.selectionId}>{agentKeyLabel(key)}</option>)}
+  </>;
+}
 
 function isLocalCredentialRef(reference: string | null | undefined): reference is string {
   return Boolean(reference?.startsWith("xsh-local/"));
@@ -70,7 +84,7 @@ export function SessionEditor({
   );
   const [groupId, setGroupId] = useState(session?.groupId ?? "");
   const [authType, setAuthType] = useState<AuthType>(
-    existingAuthType === "privateKey" ? "privateKey" : existingAuthType === "agent" ? "agent" : "password",
+    existingAuthType,
   );
   const [agentFingerprint, setAgentFingerprint] = useState(
     session?.authentication.type === "agent"
@@ -86,9 +100,11 @@ export function SessionEditor({
       ? session.authentication.privateKeyPath
       : "",
   );
+  const [certificatePath, setCertificatePath] = useState(session?.authentication.type === "privateKey" ? session.authentication.certificatePath ?? "" : "");
+  const [proxyCertificatePath, setProxyCertificatePath] = useState(existingProxyAuth?.type === "privateKey" ? existingProxyAuth.certificatePath ?? "" : "");
   const [passphrase, setPassphrase] = useState("");
   const [proxyAuthType, setProxyAuthType] = useState<AuthType>(
-    existingProxyAuth?.type === "privateKey" ? "privateKey" : existingProxyAuth?.type === "agent" ? "agent" : "password",
+    existingProxyAuth?.type ?? "password",
   );
   const [proxyAgentFingerprint, setProxyAgentFingerprint] = useState(
     existingProxyAuth?.type === "agent"
@@ -117,6 +133,7 @@ export function SessionEditor({
   const [scrollbackLines, setScrollbackLines] = useState(
     String(session?.terminal.scrollbackLines ?? defaultTerminalProfile().scrollbackLines),
   );
+  const [tmuxSession, setTmuxSession] = useState(session?.terminal.tmuxSession ?? "");
   const [terminalFontFamily, setTerminalFontFamily] = useState(
     session?.terminal.fontFamily ?? "",
   );
@@ -227,6 +244,21 @@ export function SessionEditor({
     }
   };
 
+  const certificateField = (forProxy: boolean) => {
+    const setPath = forProxy ? setProxyCertificatePath : setCertificatePath;
+    return <label className="field field-span-2"><span>OpenSSH 用户证书（可选）</span>
+      <div className="input-action-row">
+        <input value={forProxy ? proxyCertificatePath : certificatePath} onChange={event => setPath(event.target.value)}
+          placeholder="默认查找私钥旁的同名 -cert.pub 文件" />
+        <button type="button" onClick={async () => {
+          try {
+            const selected = await open({ title: "选择 OpenSSH 用户证书", defaultPath: sshKeyDefaults?.sshDirectory, multiple: false });
+            if (typeof selected === "string") setPath(selected);
+          } catch (caught) { setError(String(caught)); }
+        }}>选择证书</button>
+      </div></label>;
+  };
+
   const openSshDirectory = async () => {
     try {
       const defaults = sshKeyDefaults ?? await api.getSshKeyDefaults();
@@ -313,6 +345,8 @@ export function SessionEditor({
         }
         if (!credentialRef) throw new Error("请输入 SSH 密码");
         authentication = { type: "password", credentialRef };
+      } else if (authType === "keyboardInteractive") {
+        authentication = { type: "keyboardInteractive", credentialRef: null };
       } else if (authType === "agent") {
         authentication = {
           type: "agent",
@@ -329,13 +363,13 @@ export function SessionEditor({
           passphraseRef = await api.createCredential("keyPassphrase", passphrase);
           createdCredentialRefs.push(passphraseRef);
         }
-        authentication = { type: "privateKey", privateKeyPath, passphraseRef };
+        authentication = { type: "privateKey", privateKeyPath, certificatePath: certificatePath.trim() || null, passphraseRef };
       }
 
       let proxyJumpAuthentication: AuthenticationMethod | null = null;
       if (proxyAuthEnabled) {
         if (!proxyJump.trim()) {
-          throw new Error("启用跳板机独立认证前，请先填写 ProxyJump");
+          throw new Error("启用首跳独立认证前，请先填写 ProxyJump");
         }
         if (proxyAuthType === "password") {
           let credentialRef =
@@ -349,6 +383,8 @@ export function SessionEditor({
           }
           if (!credentialRef) throw new Error("请输入跳板机密码");
           proxyJumpAuthentication = { type: "password", credentialRef };
+        } else if (proxyAuthType === "keyboardInteractive") {
+          proxyJumpAuthentication = { type: "keyboardInteractive", credentialRef: null };
         } else if (proxyAuthType === "agent") {
           proxyJumpAuthentication = {
             type: "agent",
@@ -371,6 +407,7 @@ export function SessionEditor({
           proxyJumpAuthentication = {
             type: "privateKey",
             privateKeyPath: proxyPrivateKeyPath,
+            certificatePath: proxyCertificatePath.trim() || null,
             passphraseRef,
           };
         }
@@ -379,6 +416,9 @@ export function SessionEditor({
       const parsedScrollback = Number(scrollbackLines.trim());
       if (!/^\d+$/.test(scrollbackLines.trim()) || !Number.isInteger(parsedScrollback) || parsedScrollback < 100 || parsedScrollback > 1_000_000) {
         throw new Error("终端回滚行数必须在 100 到 1,000,000 之间");
+      }
+      if (tmuxSession.trim() && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(tmuxSession.trim())) {
+        throw new Error("tmux 会话名须以英文字母或数字开头，最多 64 个字符，可包含短横线和下划线");
       }
       const parsedTerminalFontSize = Number(terminalFontSize.trim());
       if (!/^\d+(\.\d+)?$/.test(terminalFontSize.trim()) || !Number.isFinite(parsedTerminalFontSize) || parsedTerminalFontSize < 10 || parsedTerminalFontSize > 48) {
@@ -467,6 +507,7 @@ export function SessionEditor({
         proxyJumpAuthentication,
         authentication,
         terminal: {
+          tmuxSession: tmuxSession.trim() || null,
           terminalType: terminalType.trim() || defaultTerminalProfile().terminalType,
           encoding: encoding.trim() || defaultTerminalProfile().encoding,
           scrollbackLines: parsedScrollback,
@@ -565,16 +606,16 @@ export function SessionEditor({
             </summary>
             <div className="proxy-jump-body">
               <div className="form-grid">
-                <label className="field field-span-2"><span>ProxyJump</span><input value={proxyJump} onChange={(e) => setProxyJump(e.target.value)} placeholder="bastion 或 ops@bastion:2200" /><small className="field-help">支持单级跳板机，也支持 ~/.ssh/config 中的别名。</small></label>
-                <label className="field field-span-2"><span>跳板机用户名覆盖（可选）</span><input value={proxyJumpUsername} onChange={(e) => setProxyJumpUsername(e.target.value)} placeholder="留空使用 ops@host 中的用户，或跟随目标用户名" /></label>
+                <label className="field field-span-2"><span>ProxyJump</span><input value={proxyJump} onChange={(e) => setProxyJump(e.target.value)} placeholder="ops@bastion:2200,inner" /><small className="field-help">多级跳板按连接顺序用逗号分隔，支持 ~/.ssh/config 别名。别名展开出的前置跳板使用自己的 IdentityFile 或 SSH Agent。只填写一个跳板时，关闭独立认证会沿用目标会话的认证方式。</small></label>
+                <label className="field field-span-2"><span>第一个显式跳板的用户名（可选）</span><input value={proxyJumpUsername} onChange={(e) => setProxyJumpUsername(e.target.value)} placeholder="留空使用 ops@host 中的用户，或跟随目标用户名" /></label>
               </div>
 
               <div className="form-section proxy-auth-section">
                 <div className="section-heading"><KeyRound size={15} />跳板机认证（可选）</div>
-                <label className="check-row"><span><input type="checkbox" checked={proxyAuthEnabled} onChange={(e) => setProxyAuthEnabled(e.target.checked)} />使用独立认证（关闭时跟随目标会话认证）</span></label>
+                <label className="check-row"><span><input type="checkbox" checked={proxyAuthEnabled} onChange={(e) => setProxyAuthEnabled(e.target.checked)} />为填写的第一个跳板指定认证方式</span></label>
                 {proxyAuthEnabled && <>
-                  <div className="segmented-control"><button className={proxyAuthType === "password" ? "active" : ""} onClick={() => setProxyAuthType("password")}>密码</button><button className={proxyAuthType === "privateKey" ? "active" : ""} onClick={() => setProxyAuthType("privateKey")}>SSH Key</button><button className={proxyAuthType === "agent" ? "active" : ""} onClick={() => setProxyAuthType("agent")}>SSH Agent</button></div>
-                  {proxyAuthType === "password" ? <label className="field"><span>跳板机密码 {proxyPasswordSaved && <em className="credential-saved-badge">•••••••• 已保存</em>}</span><input type="password" value={proxyPassword} onChange={(e) => setProxyPassword(e.target.value)} placeholder={proxyPasswordSaved ? "留空保持已保存的密码" : "请输入跳板机密码"} autoComplete="new-password" /></label> : proxyAuthType === "agent" ? <label className="field"><span>跳板机 Agent 身份（可选）</span><select value={proxyAgentFingerprint} onChange={(e) => setProxyAgentFingerprint(e.target.value)}><option value="">自动尝试 Agent 中的密钥</option>{agentKeys.map((key) => <option key={key.fingerprint} value={key.fingerprint}>{key.algorithm} · {key.fingerprint}{key.comment ? ` · ${key.comment}` : ""}</option>)}</select></label> : <div className="form-grid"><label className="field field-span-2"><span>跳板机私钥文件</span><div className="input-action-row"><input value={proxyPrivateKeyPath} onChange={(e) => setProxyPrivateKeyPath(e.target.value)} placeholder="~/.ssh/id_ed25519_jump" /><button type="button" className="secondary-button" onClick={() => void choosePrivateKey(true)}>选择私钥</button></div><div className="private-key-actions"><button type="button" className="link-button private-key-directory-button" onClick={() => void openSshDirectory()}><FolderOpen size={13} />打开 ~/.ssh</button>{sshKeyDefaults?.defaultKeyPath && <button type="button" className="link-button" onClick={() => useDefaultPrivateKey(true)}>使用默认密钥</button>}</div><small className="field-help">选择器会默认打开 ~/.ssh，不需要在 Finder 中显示隐藏目录。</small></label><label className="field field-span-2"><span>跳板机 Key Passphrase（没有则留空） {proxyPassphraseSaved && <em className="credential-saved-badge">•••••••• 已保存</em>}</span><input type="password" value={proxyPassphrase} onChange={(e) => setProxyPassphrase(e.target.value)} placeholder={proxyPassphraseSaved ? "留空保持已保存的 Passphrase" : "没有则留空"} autoComplete="new-password" /></label></div>}
+                  <div className="segmented-control"><button className={proxyAuthType === "password" ? "active" : ""} onClick={() => setProxyAuthType("password")}>密码</button><button className={proxyAuthType === "privateKey" ? "active" : ""} onClick={() => setProxyAuthType("privateKey")}>SSH Key</button><button className={proxyAuthType === "agent" ? "active" : ""} onClick={() => setProxyAuthType("agent")}>SSH Agent</button><button className={proxyAuthType === "keyboardInteractive" ? "active" : ""} onClick={() => setProxyAuthType("keyboardInteractive")}>交互式验证</button></div>
+                  {proxyAuthType === "keyboardInteractive" ? <p className="field-help">连接时按服务器提示输入密码或验证码。</p> : proxyAuthType === "password" ? <label className="field"><span>跳板机密码 {proxyPasswordSaved && <em className="credential-saved-badge">•••••••• 已保存</em>}</span><input type="password" value={proxyPassword} onChange={(e) => setProxyPassword(e.target.value)} placeholder={proxyPasswordSaved ? "留空保持已保存的密码" : "请输入跳板机密码"} autoComplete="new-password" /></label> : proxyAuthType === "agent" ? <label className="field"><span>跳板机 Agent 身份（可选）</span><select value={proxyAgentFingerprint} onChange={(e) => setProxyAgentFingerprint(e.target.value)}>{agentOptions(agentKeys, proxyAgentFingerprint)}</select></label> : <div className="form-grid"><label className="field field-span-2"><span>跳板机私钥文件</span><div className="input-action-row"><input value={proxyPrivateKeyPath} onChange={(e) => setProxyPrivateKeyPath(e.target.value)} placeholder="~/.ssh/id_ed25519_jump" /><button type="button" className="secondary-button" onClick={() => void choosePrivateKey(true)}>选择私钥</button></div><div className="private-key-actions"><button type="button" className="link-button private-key-directory-button" onClick={() => void openSshDirectory()}><FolderOpen size={13} />打开 ~/.ssh</button>{sshKeyDefaults?.defaultKeyPath && <button type="button" className="link-button" onClick={() => useDefaultPrivateKey(true)}>使用默认密钥</button>}</div><small className="field-help">选择器会默认打开 ~/.ssh，不需要在 Finder 中显示隐藏目录。</small></label>{certificateField(true)}<label className="field field-span-2"><span>跳板机 Key Passphrase（没有则留空） {proxyPassphraseSaved && <em className="credential-saved-badge">•••••••• 已保存</em>}</span><input type="password" value={proxyPassphrase} onChange={(e) => setProxyPassphrase(e.target.value)} placeholder={proxyPassphraseSaved ? "留空保持已保存的 Passphrase" : "没有则留空"} autoComplete="new-password" /></label></div>}
                 </>}
               </div>
             </div>
@@ -690,8 +731,8 @@ export function SessionEditor({
           <div className="form-section">
             <div className="section-heading"><KeyRound size={15} />{isRemoteDesktop ? "SSH 服务器认证（加密通道）" : "目标主机认证"}</div>
             <p className="section-description">{authType === "password" ? "使用服务器账号的登录密码，不是 XSH 或云平台网站的密码。" : authType === "privateKey" ? "选择保存在本机的私钥文件；公钥需已由管理员安装在服务器上。" : "使用本机 SSH Agent 已加载的密钥；不确定时可先选择密码或私钥。"}</p>
-            <div className="segmented-control"><button className={authType === "password" ? "active" : ""} onClick={() => setAuthType("password")}>密码</button><button className={authType === "privateKey" ? "active" : ""} onClick={() => setAuthType("privateKey")}>SSH Key</button><button className={authType === "agent" ? "active" : ""} onClick={() => setAuthType("agent")}>SSH Agent</button></div>
-            {authType === "password" ? <label className="field"><span>密码 {passwordSaved && <em className="credential-saved-badge">•••••••• 已保存</em>}</span><input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder={passwordSaved ? "留空保持已保存的密码" : "请输入 SSH 密码"} autoComplete="new-password" /></label> : authType === "agent" ? <label className="field"><span>Agent 身份（可选）</span><select value={agentFingerprint} onChange={(e) => setAgentFingerprint(e.target.value)}><option value="">自动尝试 Agent 中的密钥</option>{agentKeys.map((key) => <option key={key.fingerprint} value={key.fingerprint}>{key.algorithm} · {key.fingerprint}{key.comment ? ` · ${key.comment}` : ""}{key.certificate ? " · 证书" : ""}</option>)}</select><small className="field-help">{agentLoading ? "正在读取本机 SSH Agent…" : agentKeys.length ? `已发现 ${agentKeys.length} 个 Agent 身份` : "未发现身份；保存后连接时会再次检测"}<button type="button" className="link-button" onClick={() => void refreshAgentKeys()}>刷新</button></small></label> : <div className="form-grid"><label className="field field-span-2"><span>私钥文件</span><div className="input-action-row"><input value={privateKeyPath} onChange={(e) => setPrivateKeyPath(e.target.value)} placeholder="~/.ssh/id_ed25519" /><button type="button" className="secondary-button" onClick={() => void choosePrivateKey()}>选择私钥</button></div><div className="private-key-actions"><button type="button" className="link-button private-key-directory-button" onClick={() => void openSshDirectory()}><FolderOpen size={13} />打开 ~/.ssh</button>{sshKeyDefaults?.defaultKeyPath && <button type="button" className="link-button" onClick={() => useDefaultPrivateKey()}>使用默认密钥</button>}</div><small className="field-help">选择器会默认打开 ~/.ssh，不需要在 Finder 中显示隐藏目录。</small></label><label className="field field-span-2"><span>Key Passphrase（没有则留空） {passphraseSaved && <em className="credential-saved-badge">•••••••• 已保存</em>}</span><input type="password" value={passphrase} onChange={(e) => setPassphrase(e.target.value)} placeholder={passphraseSaved ? "留空保持已保存的 Passphrase" : "没有则留空"} autoComplete="new-password" /></label></div>}
+            <div className="segmented-control"><button className={authType === "password" ? "active" : ""} onClick={() => setAuthType("password")}>密码</button><button className={authType === "privateKey" ? "active" : ""} onClick={() => setAuthType("privateKey")}>SSH Key</button><button className={authType === "agent" ? "active" : ""} onClick={() => setAuthType("agent")}>SSH Agent</button><button className={authType === "keyboardInteractive" ? "active" : ""} onClick={() => setAuthType("keyboardInteractive")}>交互式验证</button></div>
+            {authType === "keyboardInteractive" ? <p className="field-help">连接时按服务器提示输入密码或验证码。</p> : authType === "password" ? <label className="field"><span>密码 {passwordSaved && <em className="credential-saved-badge">•••••••• 已保存</em>}</span><input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder={passwordSaved ? "留空保持已保存的密码" : "请输入 SSH 密码"} autoComplete="new-password" /></label> : authType === "agent" ? <label className="field"><span>Agent 身份（可选）</span><select value={agentFingerprint} onChange={(e) => setAgentFingerprint(e.target.value)}>{agentOptions(agentKeys, agentFingerprint)}</select><small className="field-help">{agentLoading ? "正在读取本机 SSH Agent…" : agentKeys.length ? `已发现 ${agentKeys.length} 个 Agent 身份` : "未发现身份；保存后连接时会再次检测"}<button type="button" className="link-button" onClick={() => void refreshAgentKeys()}>刷新</button></small></label> : <div className="form-grid"><label className="field field-span-2"><span>私钥文件</span><div className="input-action-row"><input value={privateKeyPath} onChange={(e) => setPrivateKeyPath(e.target.value)} placeholder="~/.ssh/id_ed25519" /><button type="button" className="secondary-button" onClick={() => void choosePrivateKey()}>选择私钥</button></div><div className="private-key-actions"><button type="button" className="link-button private-key-directory-button" onClick={() => void openSshDirectory()}><FolderOpen size={13} />打开 ~/.ssh</button>{sshKeyDefaults?.defaultKeyPath && <button type="button" className="link-button" onClick={() => useDefaultPrivateKey()}>使用默认密钥</button>}</div><small className="field-help">选择器会默认打开 ~/.ssh，不需要在 Finder 中显示隐藏目录。</small></label>{certificateField(false)}<label className="field field-span-2"><span>Key Passphrase（没有则留空） {passphraseSaved && <em className="credential-saved-badge">•••••••• 已保存</em>}</span><input type="password" value={passphrase} onChange={(e) => setPassphrase(e.target.value)} placeholder={passphraseSaved ? "留空保持已保存的 Passphrase" : "没有则留空"} autoComplete="new-password" /></label></div>}
           </div>
           )}
 
@@ -703,6 +744,7 @@ export function SessionEditor({
             <div className="form-grid">
               <label className="field"><span>环境</span><select value={environment} onChange={(e) => setEnvironment(e.target.value)}><option value="production">生产</option><option value="staging">预发布</option><option value="testing">测试</option><option value="development">开发</option></select></label>
             <label className="field"><span>默认远程目录</span><input value={initialDirectory} onChange={(e) => setInitialDirectory(e.target.value)} placeholder="/var/www/app" /></label>
+            <label className="field field-span-2"><span>持久终端 · tmux 会话名（可选）</span><input value={tmuxSession} onChange={event => setTmuxSession(event.target.value)} maxLength={64} placeholder="例如 ops-maintenance" spellCheck={false} /><small className="field-help">留空使用普通 Shell。填写后，重连会接回远端同名终端。初始目录和启动命令只在创建时应用，远端需已安装 tmux。</small></label>
             <label className="field field-span-2"><span>连接后执行命令（可选）</span><textarea className="session-startup-command" value={startupCommand} onChange={(e) => setStartupCommand(e.target.value)} placeholder="例如：clear\nuname -a" rows={3} spellCheck={false} /><small className="field-help">连接成功、进入默认目录后自动发送；支持多行。不要填写密码、Token、私钥或其他敏感信息。</small></label>
             <details className="session-terminal-options field-span-2">
               <summary><ChevronDown size={14} />终端配置</summary>
@@ -710,7 +752,7 @@ export function SessionEditor({
                 <label className="field"><span>终端类型（TERM）</span><input value={terminalType} onChange={(e) => setTerminalType(e.target.value)} placeholder="xterm-256color" /></label>
                 <label className="field"><span>编码</span><select value={encoding} onChange={(e) => setEncoding(e.target.value)}><option value="utf-8">UTF-8</option><option value="gbk">GBK</option><option value="gb18030">GB18030</option></select></label>
                 <label className="field"><span>回滚行数</span><input inputMode="numeric" list="xsh-scrollback-presets" value={scrollbackLines} onChange={(e) => setScrollbackLines(e.target.value)} /><small className="field-help">支持 100 到 1,000,000 行；是否生效由全局“优先使用会话设置”控制。</small></label>
-                <label className="field"><span>字体大小</span><input inputMode="decimal" value={terminalFontSize} onChange={(e) => setTerminalFontSize(e.target.value)} /><small className="field-help">留空字体名称则跟随全局设置。</small></label>
+                <label className="field"><span>终端字号</span><input inputMode="decimal" value={terminalFontSize} onChange={(e) => setTerminalFontSize(e.target.value)} /><small className="field-help">在「设置 → 终端」启用「优先使用会话中单独保存的字体和字号」后生效。</small></label>
                 <TerminalFontPicker className="field-span-2" value={terminalFontFamily} onChange={setTerminalFontFamily} allowInherit />
                 <label className="field"><span>终端配色</span><select value={TERMINAL_THEMES.some((theme) => theme.value === terminalTheme) ? terminalTheme : "xsh-dark"} onChange={(e) => setTerminalTheme(e.target.value)}><option value="xsh-dark">跟随全局终端配色</option>{TERMINAL_THEMES.map((theme) => <option key={theme.value} value={theme.value}>{theme.label}</option>)}</select></label>
                 <datalist id="xsh-scrollback-presets"><option value="10000" /><option value="50000" /><option value="100000" /><option value="250000" /><option value="500000" /><option value="1000000" /></datalist>

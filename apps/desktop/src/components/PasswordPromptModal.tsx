@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Lock, X } from "lucide-react";
 
 interface PasswordPromptModalProps {
@@ -6,11 +6,13 @@ interface PasswordPromptModalProps {
   title: string;
   description: string;
   busy?: boolean;
+  children?: ReactNode;
+  submitLabel?: string;
   onSubmit: (password: string) => void;
   onClose: () => void;
 }
 
-export function PasswordPromptModal({ mode, title, description, busy = false, onSubmit, onClose }: PasswordPromptModalProps) {
+export function PasswordPromptModal({ mode, title, description, busy = false, children, submitLabel, onSubmit, onClose }: PasswordPromptModalProps) {
   const [password, setPassword] = useState("");
   const [confirmation, setConfirmation] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -21,6 +23,7 @@ export function PasswordPromptModal({ mode, title, description, busy = false, on
   }, [busy]);
 
   const submit = () => {
+    if (busy) return;
     if (!password) {
       setError("请输入文件密码。");
       return;
@@ -66,11 +69,12 @@ export function PasswordPromptModal({ mode, title, description, busy = false, on
             />
           </label>}
           <small className="field-help">密码不会保存。导入文件在解密和校验成功前不会写入数据。</small>
+          {children}
           {error && <div className="form-error">{error}</div>}
         </div>
         <footer className="modal-footer">
           <button className="secondary-button" disabled={busy} onClick={onClose}>取消</button>
-          <button className="primary-button" disabled={busy} onClick={submit}>{busy ? "处理中…" : mode === "export" ? "加密导出" : "解密导入"}</button>
+          <button className="primary-button" disabled={busy} onClick={submit}>{busy ? "处理中…" : submitLabel ?? (mode === "export" ? "加密导出" : "解密导入")}</button>
         </footer>
       </section>
     </div>

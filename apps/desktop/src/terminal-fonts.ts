@@ -1,13 +1,34 @@
-export const DEFAULT_TERMINAL_FONT_FAMILY = '"Cascadia Mono", "Cascadia Code", "SFMono-Regular", "SF Mono", Menlo, Consolas, "Courier New", monospace';
+export const DEFAULT_UI_FONT_FAMILY = '"XSH Noto Sans SC", sans-serif';
+export const DEFAULT_TERMINAL_FONT_FAMILY = '"XSH JetBrains Mono", "XSH Noto Sans SC", monospace';
+export const SYSTEM_TERMINAL_FONT_FAMILY = '"Cascadia Mono", "Cascadia Code", "SFMono-Regular", "SF Mono", Menlo, Consolas, "Courier New", monospace';
+const MESLO_FONT_FAMILY = '"XSH Meslo LG S", "XSH Noto Sans SC", monospace';
+const MONACO_FONT_FAMILY = `"Monaco", ${MESLO_FONT_FAMILY}`;
+const LEGACY_MONACO_PRESET = '"Monaco", "SFMono-Regular", Menlo, Consolas, monospace';
+
+export function resolveTerminalFontFamily(value: string): string {
+  return value === LEGACY_MONACO_PRESET ? MONACO_FONT_FAMILY : value;
+}
+
+export const UI_FONTS = [
+  { label: "思源黑体 · Noto Sans SC（内置）", value: DEFAULT_UI_FONT_FAMILY },
+  { label: "思源宋体 · Noto Serif SC（内置）", value: '"XSH Noto Serif SC", serif' },
+  { label: "系统界面字体", value: '-apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Microsoft YaHei", sans-serif' },
+  { label: "苹方 / PingFang SC", value: '"PingFang SC", -apple-system, sans-serif' },
+  { label: "微软雅黑 / Microsoft YaHei", value: '"Microsoft YaHei", "Segoe UI", sans-serif' },
+  { label: "Segoe UI", value: '"Segoe UI", Arial, sans-serif' },
+] as const;
 
 export const TERMINAL_FONTS = [
-  { label: "系统等宽字体（推荐）", value: DEFAULT_TERMINAL_FONT_FAMILY },
+  { label: "JetBrains Mono（内置）", value: DEFAULT_TERMINAL_FONT_FAMILY },
+  { label: "Source Code Pro（内置）", value: '"XSH Source Code Pro", "XSH Noto Sans SC", monospace' },
+  { label: "Meslo LG S（内置）", value: MESLO_FONT_FAMILY },
+  { label: "系统等宽字体", value: SYSTEM_TERMINAL_FONT_FAMILY },
   { label: "Cascadia Mono", value: '"Cascadia Mono", Consolas, monospace' },
   { label: "Cascadia Code", value: '"Cascadia Code", Consolas, monospace' },
   { label: "Consolas", value: 'Consolas, "Courier New", monospace' },
-  { label: "JetBrains Mono", value: '"JetBrains Mono", Menlo, monospace' },
+  { label: "JetBrains Mono（本机）", value: '"JetBrains Mono", Menlo, monospace' },
   { label: "Fira Code", value: '"Fira Code", Consolas, monospace' },
-  { label: "Source Code Pro", value: '"Source Code Pro", Consolas, monospace' },
+  { label: "Source Code Pro（本机）", value: '"Source Code Pro", Consolas, monospace' },
   { label: "IBM Plex Mono", value: '"IBM Plex Mono", Consolas, monospace' },
   { label: "Hack", value: 'Hack, Menlo, Consolas, monospace' },
   { label: "Inconsolata", value: 'Inconsolata, Consolas, monospace' },
@@ -15,7 +36,7 @@ export const TERMINAL_FONTS = [
   { label: "DejaVu Sans Mono", value: '"DejaVu Sans Mono", Consolas, monospace' },
   { label: "SF Mono", value: '"SFMono-Regular", Menlo, monospace' },
   { label: "Menlo", value: 'Menlo, Monaco, monospace' },
-  { label: "Monaco", value: '"Monaco", "SFMono-Regular", Menlo, Consolas, monospace' },
+  { label: "Monaco", value: MONACO_FONT_FAMILY },
   { label: "Courier New", value: '"Courier New", Courier, monospace' },
 ] as const;
 

@@ -1,5 +1,16 @@
 PRAGMA foreign_keys = ON;
 
+CREATE TABLE IF NOT EXISTS session_import_receipts (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    digest TEXT NOT NULL,
+    summary TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pending_session_restores (
+    id TEXT PRIMARY KEY NOT NULL,
+    payload TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS session_groups (
     id TEXT PRIMARY KEY NOT NULL,
     parent_id TEXT REFERENCES session_groups(id) ON DELETE CASCADE,

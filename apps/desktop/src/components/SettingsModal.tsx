@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
 import { open, save as saveFile } from "@tauri-apps/plugin-dialog";
 import { Bot, Check, Copy, Download, Fingerprint, Gauge, Keyboard, Monitor, RotateCcw, Shield, TerminalSquare, Trash2, X } from "lucide-react";
 import { api } from "../api";
@@ -6,7 +6,7 @@ import { confirmDialog, isDialogOpen } from "./DialogHost";
 import { defaultPreferences, type AccentColor, type AppPreferences } from "../preferences";
 import { getTheme, getThemeTokens, resolveTerminalTheme, terminal256ColorPalette, TERMINAL_THEMES, THEMES } from "../themes";
 import { useResolvedTheme } from "../use-resolved-theme";
-import { TERMINAL_FONT_WEIGHTS } from "../terminal-fonts";
+import { resolveTerminalFontFamily, TERMINAL_FONT_WEIGHTS, UI_FONTS } from "../terminal-fonts";
 import { TerminalFontPicker } from "./TerminalFontPicker";
 import { AiServiceSettings } from "./AiServiceSettings";
 import { AppUpdateSettings } from "./AppUpdateSettings";
@@ -31,6 +31,7 @@ export function SettingsModal({ preferences, onSave, onClose, onToast, initialSe
   const systemTheme = useResolvedTheme("system");
   const previewTheme = draft.theme === "system" ? systemTheme : draft.theme;
   const terminalPreview = resolveTerminalTheme("xsh-dark", previewTheme, draft.terminalTheme);
+  const previewFontFamily = resolveTerminalFontFamily(draft.terminalFontFamily);
   const themeChoices = [
     { ...getTheme(systemTheme), value: "system" as const, label: "跟随系统", description: "按系统外观自动切换浅色和深海主题。" },
     ...THEMES,
@@ -260,7 +261,13 @@ export function SettingsModal({ preferences, onSave, onClose, onToast, initialSe
 
                 <SettingsHeading title="界面字体" description="提高字号可以改善高分屏上的可读性。" />
                 <div className="settings-form-grid">
-                  <label className="field"><span>字体</span><select value={draft.uiFontFamily} onChange={(event) => patch({ uiFontFamily: event.target.value })}>{UI_FONTS.map((font) => <option key={font.value} value={font.value}>{font.label}</option>)}</select></label>
+                  <label className="field">
+                    <span>界面字体</span>
+                    <select value={draft.uiFontFamily} onChange={(event) => patch({ uiFontFamily: event.target.value })}>
+                      {!UI_FONTS.some(font => font.value === draft.uiFontFamily) && <option value={draft.uiFontFamily}>自定义 · {draft.uiFontFamily}</option>}
+                      {UI_FONTS.map(font => <option key={font.value} value={font.value}>{font.label}</option>)}
+                    </select>
+                  </label>
                   <RangeField label="界面字号" value={draft.uiFontSize} min={12} max={18} step={1} suffix="px" onChange={(value) => patch({ uiFontSize: value })} />
                 </div>
                 <div className="font-preview" style={{ fontFamily: draft.uiFontFamily, fontSize: draft.uiFontSize }}>
@@ -285,12 +292,12 @@ export function SettingsModal({ preferences, onSave, onClose, onToast, initialSe
                   {[{ value: "xsh-dark" as const, label: "跟随界面", palette: resolveTerminalTheme("xsh-dark", previewTheme) }, ...TERMINAL_THEMES].map((theme) => (
                     <label key={theme.value} className={`terminal-theme-choice ${draft.terminalTheme === theme.value ? "selected" : ""}`}>
                       <input className="theme-choice-input" type="radio" name="xsh-terminal-theme" value={theme.value} checked={draft.terminalTheme === theme.value} onChange={() => patch({ terminalTheme: theme.value })} />
-                      <span className="terminal-theme-sample" style={{ background: theme.palette.background, color: theme.palette.foreground, fontFamily: draft.terminalFontFamily, fontWeight: draft.terminalFontWeight }} aria-hidden="true"><span style={{ color: theme.palette.green }}>$</span> Aa <span style={{ color: theme.palette.blue }}>256</span></span>
+                      <span className="terminal-theme-sample" style={{ background: theme.palette.background, color: theme.palette.foreground, fontFamily: previewFontFamily, fontWeight: draft.terminalFontWeight }} aria-hidden="true"><span style={{ color: theme.palette.green }}>$</span> Aa <span style={{ color: theme.palette.blue }}>256</span></span>
                       <span className="terminal-theme-label">{theme.label}{draft.terminalTheme === theme.value && <Check size={12} aria-hidden="true" />}</span>
                     </label>
                   ))}
                 </div>
-                <div className="terminal-font-preview" aria-label="终端外观预览" style={{ fontFamily: draft.terminalFontFamily, fontSize: draft.terminalFontSize, lineHeight: draft.terminalLineHeight, fontWeight: draft.terminalFontWeight, background: terminalPreview.background, color: terminalPreview.foreground }}>
+                <div className="terminal-font-preview" aria-label="终端外观预览" style={{ fontFamily: previewFontFamily, fontSize: draft.terminalFontSize, lineHeight: draft.terminalLineHeight, fontWeight: draft.terminalFontWeight, background: terminalPreview.background, color: terminalPreview.foreground }}>
                   <div><span className="prompt" style={{ color: terminalPreview.green }}>user@server</span>:<span className="path" style={{ color: terminalPreview.blue }}>~/projects/xsh</span>$ cargo test</div>
                   <div className="success" style={{ color: terminalPreview.green }}>test result: ok. 12 passed; 0 failed</div>
                   <div>中文路径与日志显示测试：连接成功</div>
@@ -302,7 +309,7 @@ export function SettingsModal({ preferences, onSave, onClose, onToast, initialSe
                 <div className="terminal-color-preview" role="img" aria-label="xterm 256 色色板">
                   {terminalColors.map((color, index) => <span key={index} style={{ background: color }} title={`xterm ${index} · ${color}`} />)}
                 </div>
-                <p className="field-help">0–15 色跟随配色方案，16–255 色保持标准 xterm 色立方和灰阶。字体的可用字重取决于本机安装的字体。</p>
+                <p className="field-help">0–15 色跟随配色方案，16–255 色保持标准 xterm 色立方和灰阶。</p>
                 <SettingsHeading title="终端回滚缓冲区" description="控制每个终端可以向上查看的历史输出，最高支持 100 万行。" />
                 <div className="settings-form-grid">
                   <label className="field">
@@ -475,7 +482,12 @@ function SettingsHeading({ title, description }: { title: string; description: s
 }
 
 function RangeField({ label, value, min, max, step, suffix, onChange }: { label: string; value: number; min: number; max: number; step: number; suffix: string; onChange: (value: number) => void }) {
-  return <label className="field range-field"><span>{label}<output>{value}{suffix}</output></span><input type="range" min={min} max={max} step={step} value={value} onChange={(event) => onChange(Number(event.target.value))} /></label>;
+  const id = useId();
+  return <label className="field range-field" htmlFor={id}>
+    <span>{label}<output htmlFor={id} aria-hidden="true">{value}{suffix}</output></span>
+    <input id={id} type="range" min={min} max={max} step={step} value={value}
+      aria-valuetext={`${value}${suffix}`} onChange={event => onChange(Number(event.target.value))} />
+  </label>;
 }
 
 type BandwidthUnit = "kib" | "mib";
@@ -592,12 +604,6 @@ const ACCENTS: { value: AccentColor; label: string; color: string }[] = [
   { value: "cyan", label: "青色", color: "#39b8d6" }, { value: "blue", label: "蓝色", color: "#4f8cff" },
   { value: "green", label: "绿色", color: "#42b883" }, { value: "orange", label: "橙色", color: "#e58b45" },
   { value: "purple", label: "紫色", color: "#9b7ee8" },
-];
-const UI_FONTS = [
-  { label: "系统默认（推荐）", value: defaultPreferences.uiFontFamily },
-  { label: "苹方 / PingFang SC", value: '"PingFang SC", -apple-system, sans-serif' },
-  { label: "微软雅黑 / Microsoft YaHei", value: '"Microsoft YaHei", "Segoe UI", sans-serif' },
-  { label: "Segoe UI", value: '"Segoe UI", Arial, sans-serif' },
 ];
 function FontWeightField({ label, value, onChange }: { label: string; value: number; onChange: (value: number) => void }) {
   return (

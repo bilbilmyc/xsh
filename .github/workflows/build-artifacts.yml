@@ -17,9 +17,16 @@ env:
 
 jobs:
   macos:
-    name: Build macOS personal app
-    # Match macOS 15's library-validation behavior on Apple Silicon.
-    runs-on: macos-15
+    name: Build macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: aarch64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -47,24 +54,39 @@ jobs:
 
       - name: Verify macOS bundles
         shell: bash
+        env:
+          RELEASE_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
+          rustc -vV | grep -Fx "host: ${RELEASE_ARCH}-apple-darwin"
           dmg_path="$(find target/release/bundle/dmg -name "*.dmg" -print -quit)"
           test -n "$dmg_path"
           bash scripts/verify-macos-bundle.sh "$dmg_path"
+          version="$(node -p 'require("./apps/desktop/src-tauri/tauri.conf.json").version')"
+          mkdir -p release-assets
+          cp "$dmg_path" "release-assets/XSH_${version}_${RELEASE_ARCH}.dmg"
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
-          name: xsh-macos-personal
-          path: target/release/bundle/dmg/*.dmg
+          name: xsh-macos-${{ matrix.arch }}
+          path: release-assets/*.dmg
           if-no-files-found: error
           retention-days: 14
 
   windows:
-    name: Build Windows installers
-    # Keep the MSVC generator compatible with the image's CMake version.
-    runs-on: windows-2022
+    name: Build Windows ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            arch: x64
+            host: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            arch: arm64
+            host: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -89,16 +111,23 @@ jobs:
 
       - name: Build Windows installers
         shell: pwsh
+        env:
+          RUST_HOST: ${{ matrix.host }}
+          RELEASE_ARCH: ${{ matrix.arch }}
         run: |
-          # Share the local build's native tools and prebuilt NASM settings.
+          if ("host: $env:RUST_HOST" -notin (rustc -vV)) { throw "Unexpected Rust host for $env:RELEASE_ARCH" }
           ./scripts/build-windows.ps1 -SkipInstall
-          if (-not (Test-Path target/release/xsh-rdp-native.dll)) { throw "Missing bundled RDP library" }
-          ./scripts/verify-bundled-rdp.ps1
+          ./scripts/verify-bundled-rdp.ps1 -ExpectedArchitecture $env:RELEASE_ARCH
+          $version = (Get-Content -Raw apps/desktop/src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $prefix = "XSH_${version}_$env:RELEASE_ARCH"
+          foreach ($installer in "nsis/$prefix-setup.exe", "msi/${prefix}_en-US.msi") {
+            if (-not (Test-Path -LiteralPath "target/release/bundle/$installer" -PathType Leaf)) { throw "Missing $installer" }
+          }
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: xsh-windows-installers
+          name: xsh-windows-${{ matrix.arch }}
           path: |
             target/release/bundle/nsis/*.exe
             target/release/bundle/msi/*.msi
@@ -127,6 +156,19 @@ jobs:
           pattern: xsh-*
           path: release-assets
           merge-multiple: true
+
+      - name: Check installers for every supported architecture
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="$(node -p 'require("./apps/desktop/src-tauri/tauri.conf.json").version')"
+          test "$RELEASE_TAG" = "v$version"
+          for arch in aarch64 x86_64; do test -s "release-assets/XSH_${version}_${arch}.dmg"; done
+          for arch in x64 arm64; do
+            test -s "release-assets/nsis/XSH_${version}_${arch}-setup.exe"
+            test -s "release-assets/msi/XSH_${version}_${arch}_en-US.msi"
+          done
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

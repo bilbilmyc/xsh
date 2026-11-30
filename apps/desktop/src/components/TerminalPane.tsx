@@ -1,3 +1,7 @@
+import type { AuthChallenge } from "../types";
+import { AuthChallengeForm } from "./AuthChallengeForm";
+import { LocalCommandInput } from "./LocalCommandInput";
+import { TerminalInputWriter } from "../terminal-input-writer";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { Channel } from "@tauri-apps/api/core";
@@ -5,7 +9,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Terminal } from "@xterm/xterm";
-import { Activity, ArrowDownToLine, Bot, CaseSensitive, ChevronDown, ChevronUp, Copy, History, Minus, Plus, RefreshCw, RotateCcw, Search, Sparkles, WholeWord, X } from "lucide-react";
+import { Activity, ArrowDownToLine, Bot, CaseSensitive, ChevronDown, ChevronUp, Copy, History, Keyboard, Minus, Plus, RefreshCw, RotateCcw, Search, Sparkles, WholeWord, X } from "lucide-react";
 import { api } from "../api";
 import { writeClipboardText } from "../clipboard";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
@@ -26,10 +30,12 @@ import { TerminalExecutionList } from "./TerminalExecutionList";
 import "@xterm/xterm/css/xterm.css";
 import "./terminal-pane-layout.css";
 import { resolveTerminalTheme } from "../themes";
+import { resolveTerminalFontFamily } from "../terminal-fonts";
 import { parseTerminalDirectory } from "../directory-workspace";
 
 export interface TerminalCommandRequest {
   id: string;
+  connectionId: string | null;
   text: string;
   batchRunId?: string;
   targetTabId?: string;
@@ -87,14 +93,17 @@ export function TerminalPane({
   const webglTerminalRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const connectionIdRef = useRef<string | null>(null);
+  const [connectionIdForUi, setConnectionIdForUi] = useState<string | null>(null);
+  const [localInputOwner, setLocalInputOwner] = useState<string | null>(null);
+  const sendLocalLine = useRef<((owner: string, line: string) => Promise<void>) | null>(null);
   const connectionEnabledRef = useRef(connectionEnabled);
   connectionEnabledRef.current = connectionEnabled;
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
   const rescheduleOutputRef = useRef<(() => void) | null>(null);
+  const reconnectAllowedRef = useRef(true);
   const reconnectRef = useRef<(() => void) | null>(null);
   const lastCommandIdRef = useRef<string | null>(null);
-  const [connectionEpoch, setConnectionEpoch] = useState(0);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [connectionNotice, setConnectionNotice] = useState<string | null>(null);
   const [searchVisible, setSearchVisible] = useState(false);
@@ -105,8 +114,7 @@ export function TerminalPane({
   const [contextMenu, setContextMenu] = useState<{
     x: number; y: number; tools?: boolean; trigger?: HTMLElement; selected?: number;
   } | null>(null);
-  const [authChallenge, setAuthChallenge] = useState<{ challengeId: string; prompts: Array<{ prompt: string; echo: boolean }> } | null>(null);
-  const [authResponses, setAuthResponses] = useState<string[]>([]);
+  const [authChallenge, setAuthChallenge] = useState<AuthChallenge | null>(null);
   const searchAddonRef = useRef<SearchAddon | null>(null);
   const [sessionLog] = useState(() => new BoundedSessionLogBuffer());
   const preferencesRef = useRef(preferences);
@@ -116,6 +124,9 @@ export function TerminalPane({
   onDirectoryChangeRef.current = onDirectoryChange;
   preferencesRef.current = preferences;
   const sessionFontEnabled = preferences.useSessionTerminalFont;
+  const fontFamily = resolveTerminalFontFamily(sessionFontEnabled
+    ? session.terminal.fontFamily?.trim() || preferences.terminalFontFamily
+    : preferences.terminalFontFamily);
   const baseFontSize = sessionFontEnabled ? session.terminal.fontSize || preferences.terminalFontSize : preferences.terminalFontSize;
   const currentFontSizeRef = useRef(baseFontSize);
   const [promptTracker] = useState(() => new TerminalPromptTracker());
@@ -191,6 +202,7 @@ export function TerminalPane({
     let pendingOutput: PendingTerminalOutput[] = [];
     let pendingOutputHead = 0;
     let pendingOutputBytes = 0;
+    let lastOutputAt = -Infinity;
     const outputFrameBudgetBytes = 512 * 1024;
     // xterm yields between write calls. Keep one parser turn no larger
     // than a backend chunk even when several chunks arrive in one frame.
@@ -203,12 +215,13 @@ export function TerminalPane({
     let flushDurationSinceSample = 0;
     let lastOutputSampleAt = performance.now();
     let pendingInput = "";
+    let lastInputSentAt = -Infinity;
     let pendingExecutionIds: string[] = [];
-    let inputWrites = 0;
+    let writer: TerminalInputWriter | null = null;
     let connectGeneration = 0;
     let reconnectAttempt = 0;
     let wasConnected = false;
-    let reconnectAllowed = true;
+    reconnectAllowedRef.current = true;
     let networkOnline = navigator.onLine !== false;
     let connectPendingForNetwork = false;
     let currentState = "connecting";
@@ -228,9 +241,9 @@ export function TerminalPane({
     const terminal = new Terminal({
       cursorBlink: true,
       cursorStyle: "block",
-      fontFamily: preferencesRef.current.useSessionTerminalFont
-        ? session.terminal.fontFamily?.trim() || preferencesRef.current.terminalFontFamily
-        : preferencesRef.current.terminalFontFamily,
+      // Keep the connection usable while local font files are decoded. Applying
+      // the selected family after loading makes xterm measure its actual cells.
+      fontFamily: "monospace",
       fontSize: currentFontSizeRef.current,
       lineHeight: preferences.terminalLineHeight,
       letterSpacing: 0,
@@ -430,21 +443,39 @@ export function TerminalPane({
     rescheduleOutputRef.current = rescheduleOutput;
     const queueOutput = (text: string, bytes: number, acknowledge: OutputAcknowledge) => {
       if (bytes === 0) return;
+      const now = performance.now();
+      // Isolated keystroke echoes can reach xterm before its next paint.
+      // Leave sustained output and background tabs on the bounded batch path.
+      const interactive = bytes <= 256 && pendingOutputBytes === 0 &&
+        visibleRef.current && !document.hidden && now - lastOutputAt >= 16;
+      lastOutputAt = now;
       pendingOutput.push({ text, bytes, acknowledge });
       pendingOutputBytes += bytes;
       outputBytesSinceSample += bytes;
       outputChunksSinceSample += 1;
       reportOutputStats();
-      scheduleOutputFlush();
+      if (interactive) flushOutput();
+      else scheduleOutputFlush();
     };
 
     // Input rides JSON as a plain string (≈1x size); the legacy number[]
     // form cost ~4x per byte on every keystroke and paste. Coalescing keeps
     // the per-keystroke invoke rate bounded.
+    const resetInput = () => {
+      if (inputTimer !== undefined) window.clearTimeout(inputTimer);
+      inputTimer = undefined;
+      pendingInput = "";
+      pendingExecutionIds = [];
+      lastInputSentAt = -Infinity;
+      setConnectionIdForUi(null);
+      writer?.close();
+      writer = null;
+    };
     const flushInput = () => {
+      if (inputTimer !== undefined) window.clearTimeout(inputTimer);
       inputTimer = undefined;
       const connectionId = connectionIdRef.current;
-      if (!connectionId || pendingInput.length === 0) {
+      if (!writer || writer.connectionId !== connectionId || pendingInput.length === 0) {
         pendingInput = "";
         pendingExecutionIds = [];
         return;
@@ -453,14 +484,16 @@ export function TerminalPane({
       const recordIds = pendingExecutionIds;
       pendingInput = "";
       pendingExecutionIds = [];
-      inputWrites += 1;
-      void api.terminalWrite(connectionId, data).catch((error) => {
+      lastInputSentAt = performance.now();
+      void writer.write(data).catch((error) => {
+        if (disposed || connectionIdRef.current !== connectionId) return;
         recordIds.forEach((id) => executionLedger.failed(id));
         if (recordIds.length) publishExecutions();
         terminal.writeln(`\r\n\x1b[31m输入发送失败：${String(error)}\x1b[0m`);
-      }).finally(() => { inputWrites -= 1; });
+      });
     };
     const queueText = (text: string) => {
+      if (!writer || writer.connectionId !== connectionIdRef.current) return;
       const before = promptTracker.snapshot(connectionIdRef.current, terminal.buffer.active);
       const submitted = promptTracker.input(text);
       if (submitted && !/^\s/.test(submitted) && safeCompletionCommand(submitted)) {
@@ -476,14 +509,32 @@ export function TerminalPane({
       }
       publishPrompt();
       pendingInput += text;
-      if (pendingInput.length >= 4096) flushInput();
-      else if (inputTimer === undefined) inputTimer = window.setTimeout(flushInput, 8);
+      const wait = 8 - (performance.now() - lastInputSentAt);
+      if (wait <= 0 || pendingInput.length >= 4096) flushInput();
+      else if (inputTimer === undefined) inputTimer = window.setTimeout(flushInput, wait);
+    };
+    sendLocalLine.current = async (owner, line) => {
+      if (disposed || currentState !== "connected" || writer?.connectionId !== owner || connectionIdRef.current !== owner) {
+        throw new Error("原连接已结束，请在新连接中重新输入。");
+      }
+      const prompt = promptTracker.snapshot(owner, terminal.buffer.active);
+      if (pendingInput || writer.busy || terminal.buffer.active.type !== "normal" ||
+          (prompt.integrated && (!prompt.ready || prompt.command !== ""))) {
+        throw new Error("请等待终端回到空白的 Shell 提示符后再发送。");
+      }
+      // The draft goes directly to this PTY. Bypass command history, execution
+      // records, broadcast and AI completion, and preserve literal backslashes.
+      try {
+        await writer.write(line + "\r");
+      } catch {
+        throw new Error("发送未确认，请检查远端终端后再决定是否重发。");
+      }
     };
     setupShellRef.current = async (owner) => {
       const connectionId = connectionIdRef.current;
       const current = promptTracker.snapshot(connectionId, terminal.buffer.active);
-      if (disposed || !connectionId || !sameTerminalPrompt(owner, current)
-        || pendingInput || inputWrites > 0 || terminal.buffer.active.type !== "normal"
+      if (disposed || !connectionId || writer?.connectionId !== connectionId || !sameTerminalPrompt(owner, current)
+        || pendingInput || writer.busy || terminal.buffer.active.type !== "normal"
         || (current.integrated && (!current.ready || current.command !== ""))) {
         throw new Error("终端连接或输入已变化，请回到空白的 Shell 提示符后重试。");
       }
@@ -492,33 +543,28 @@ export function TerminalPane({
       const text = `${SHELL_INTEGRATION_COMMAND}\r`;
       promptTracker.input(text);
       publishPrompt();
-      inputWrites += 1;
-      try {
-        await api.terminalWrite(connectionId, text);
-      } finally {
-        inputWrites -= 1;
-      }
+      await writer.write(text);
     };
     sendCommandRef.current = async (text, source, executionId) => {
       const connectionId = connectionIdRef.current;
-      if (!connectionId || disposed) throw new Error("目标终端尚未连接。");
+      if (!connectionId || writer?.connectionId !== connectionId || disposed) throw new Error("目标终端尚未连接。");
       const before = promptTracker.snapshot(connectionId, terminal.buffer.active);
-      if (source === "ai" && (pendingInput || inputWrites > 0 || (before.integrated && (!before.ready || before.command !== "")))) {
+      if (source === "ai" && (pendingInput || writer.busy || (before.integrated && (!before.ready || before.command !== "")))) {
         throw new Error("请先回到空白的 Shell 提示符，再发送 AI 命令；当前命令尚未结束或输入行有内容。");
       }
       const id = executionLedger.sent(text, connectionId, source, executionCursor(), before.ready && before.command === "", false, executionId);
       publishExecutions();
       promptTracker.input(text);
       publishPrompt();
-      inputWrites += 1;
+      flushInput();
       try {
-        await api.terminalWrite(connectionId, text);
+        await writer.write(text);
       } catch (error) {
-        executionLedger.failed(id);
-        publishExecutions();
+        if (!disposed && connectionIdRef.current === connectionId) {
+          executionLedger.failed(id);
+          publishExecutions();
+        }
         throw error;
-      } finally {
-        inputWrites -= 1;
       }
     };
     const executeAiCommand = (event: Event) => {
@@ -538,8 +584,9 @@ export function TerminalPane({
     const queueBinary = (bytes: Uint8Array) => {
       flushInput();
       const connectionId = connectionIdRef.current;
-      if (!connectionId) return;
-      void api.terminalWriteBinary(connectionId, Array.from(bytes)).catch((error) => {
+      if (!connectionId || writer?.connectionId !== connectionId) return;
+      void writer.write(Array.from(bytes)).catch((error) => {
+        if (disposed || connectionIdRef.current !== connectionId) return;
         terminal.writeln(`\r\n\x1b[31m输入发送失败：${String(error)}\x1b[0m`);
       });
     };
@@ -836,6 +883,7 @@ export function TerminalPane({
 
     const reportState = (state: string) => {
       currentState = state;
+      if (state !== "connected") setLocalInputOwner(null);
       onStateChange(state);
     };
 
@@ -868,7 +916,7 @@ export function TerminalPane({
       if (
         disposed ||
         !session.autoReconnect ||
-        !reconnectAllowed ||
+        !reconnectAllowedRef.current ||
         !wasConnected
       ) return false;
       if (!networkOnline) {
@@ -899,17 +947,18 @@ export function TerminalPane({
       }
       connectPendingForNetwork = false;
       const generation = ++connectGeneration;
-      reconnectAllowed = true;
+      reconnectAllowedRef.current = true;
+      setAuthChallenge(null);
       if (reconnectTimer !== undefined) {
         window.clearTimeout(reconnectTimer);
         reconnectTimer = undefined;
       }
       const previousConnectionId = connectionIdRef.current;
+      setLocalInputOwner(null);
       executionLedger.disconnected(terminal.buffer.active);
       publishExecutions();
       connectionIdRef.current = null;
-      pendingInput = "";
-      pendingExecutionIds = [];
+      resetInput();
       promptTracker.reset();
       publishPrompt();
       onConnectionChange?.(null);
@@ -957,7 +1006,6 @@ export function TerminalPane({
         switch (event.type) {
           case "authChallenge":
             setAuthChallenge(event.payload);
-            setAuthResponses(event.payload.prompts.map(() => ""));
             reportState("authenticating");
             break;
           case "stateChanged": {
@@ -968,13 +1016,13 @@ export function TerminalPane({
               connectPendingForNetwork = false;
               setConnectionNotice(null);
             } else if (state === "disconnected") {
+              setAuthChallenge(null);
               connectionEnded = true;
               outputAcknowledger.stop();
               executionLedger.disconnected(terminal.buffer.active);
               publishExecutions();
               connectionIdRef.current = null;
-              pendingInput = "";
-              pendingExecutionIds = [];
+              resetInput();
               promptTracker.reset();
               publishPrompt();
               onConnectionChange?.(null);
@@ -986,7 +1034,7 @@ export function TerminalPane({
           }
           case "hostKeyUnknown": {
             const key = event.payload;
-            reconnectAllowed = false;
+            reconnectAllowedRef.current = false;
             void hostKeyDialog(key, "SSH").then((accepted) => {
               if (!accepted) return;
               void api.trustSessionHostKey(session.id, key)
@@ -1002,7 +1050,7 @@ export function TerminalPane({
             break;
           }
           case "hostKeyChanged":
-            reconnectAllowed = false;
+            reconnectAllowedRef.current = false;
             setConnectionError(
               `安全警告：${event.payload.host}:${event.payload.port} 的服务器密钥已变化，连接已阻止`,
             );
@@ -1014,7 +1062,6 @@ export function TerminalPane({
             break;
           case "error":
             setAuthChallenge(null);
-            setAuthResponses([]);
             setConnectionError(event.payload);
             reportState("failed");
             scheduleReconnect();
@@ -1025,12 +1072,9 @@ export function TerminalPane({
         setConnectionError(null);
         setConnectionNotice(null);
         reportState(reconnectAttempt > 0 ? "reconnecting" : "connecting");
-        const id = await api.connectTerminal(
-          session.id,
-          Math.max(terminal.cols, 1),
-          Math.max(terminal.rows, 1),
-          channel,
-        );
+        const columns = Math.max(terminal.cols, 1);
+        const rows = Math.max(terminal.rows, 1);
+        const id = await api.connectTerminal(session.id, columns, rows, channel);
         if (disposed || generation !== connectGeneration || connectionEnded) {
           outputAcknowledger.stop();
           await api.disconnectTerminal(id).catch(() => undefined);
@@ -1043,11 +1087,20 @@ export function TerminalPane({
           }
           await api.terminalAcknowledgeOutput(id, consumedBytes);
         });
+        writer = new TerminalInputWriter(id, data => typeof data === "string"
+          ? api.terminalWrite(id, data)
+          : api.terminalWriteBinary(id, data));
         connectionIdRef.current = id;
+        setConnectionIdForUi(id);
+        // A font load or layout change may have resized xterm while the
+        // connection had no ID to receive its resize event.
+        if (terminal.cols !== columns || terminal.rows !== rows) {
+          if (resizeTimer) window.clearTimeout(resizeTimer);
+          void api.terminalResize(id, terminal.cols, terminal.rows).catch(() => undefined);
+        }
         publishPrompt();
         onConnectionChange?.(id);
         setConnectionError(null);
-        setConnectionEpoch((current) => current + 1);
       } catch (error) {
         if (disposed || generation !== connectGeneration) return;
         setConnectionError(`连接失败：${String(error)}`);
@@ -1070,7 +1123,7 @@ export function TerminalPane({
     const handleOnline = () => {
       networkOnline = true;
       fitTerminal();
-      if (connectPendingForNetwork && reconnectAllowed) {
+      if (connectPendingForNetwork && reconnectAllowedRef.current) {
         terminal.writeln("\r\n\x1b[90m网络已恢复，正在重新连接…\x1b[0m");
         void connect();
       } else {
@@ -1086,14 +1139,14 @@ export function TerminalPane({
       }
       showTransientNotice("设备已唤醒，正在检查 SSH 连接…", 2_500);
       const connectionId = connectionIdRef.current;
-      if (!connectionId && reconnectAllowed && (connectPendingForNetwork || (wasConnected && session.autoReconnect))) {
+      if (!connectionId && reconnectAllowedRef.current && (connectPendingForNetwork || (wasConnected && session.autoReconnect))) {
         void connect();
         return;
       }
       if (connectionId) {
         void api.terminalResize(connectionId, Math.max(terminal.cols, 1), Math.max(terminal.rows, 1))
           .catch(() => {
-            if (!disposed && session.autoReconnect && reconnectAllowed) void connect();
+            if (!disposed && session.autoReconnect && reconnectAllowedRef.current) void connect();
           });
       }
     };
@@ -1108,7 +1161,7 @@ export function TerminalPane({
         return;
       }
       if (navigator.onLine !== false && !networkOnline) handleOnline();
-      else if (networkOnline && !connectionIdRef.current && reconnectAllowed && (connectPendingForNetwork || (wasConnected && session.autoReconnect))) {
+      else if (networkOnline && !connectionIdRef.current && reconnectAllowedRef.current && (connectPendingForNetwork || (wasConnected && session.autoReconnect))) {
         void connect();
       }
     };
@@ -1140,7 +1193,7 @@ export function TerminalPane({
       if (resizeTimer) window.clearTimeout(resizeTimer);
       if (fitTimer) window.clearTimeout(fitTimer);
       if (fitFrame !== undefined) window.cancelAnimationFrame(fitFrame);
-      if (inputTimer) window.clearTimeout(inputTimer);
+      resetInput();
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       if (noticeTimer) window.clearTimeout(noticeTimer);
       if (wakeCheckTimer) window.clearInterval(wakeCheckTimer);
@@ -1149,6 +1202,8 @@ export function TerminalPane({
       if (promptFrame !== undefined) window.cancelAnimationFrame(promptFrame);
       publishPromptRef.current = null;
       sendCommandRef.current = null;
+      sendLocalLine.current = null;
+      setLocalInputOwner(null);
       setupShellRef.current = null;
       window.removeEventListener("xsh:execute-ai-command", executeAiCommand);
       window.removeEventListener("xsh:execution-next-command", suggestAfterExecution);
@@ -1219,41 +1274,65 @@ export function TerminalPane({
   useEffect(() => {
     if (!command || command.id === lastCommandIdRef.current) return;
     const connectionId = connectionIdRef.current;
-    if (!connectionId) return;
     lastCommandIdRef.current = command.id;
+    if (!connectionId || connectionId !== command.connectionId) {
+      onCommandResult({ id: command.id, ok: false, error: "原终端连接已结束，命令未发送。", batchRunId: command.batchRunId, targetTabId: command.targetTabId });
+      return;
+    }
     const terminal = terminalRef.current;
     const text = normalizeTerminalCommand(command.text);
-    void (sendCommandRef.current?.(text, "command") ?? Promise.reject(new Error("终端尚未就绪")))
+    void (sendCommandRef.current?.(text, "command", command.id) ?? Promise.reject(new Error("终端尚未就绪")))
       .then(() => {
-        terminal?.focus();
+        if (connectionIdRef.current === connectionId && visibleRef.current) terminal?.focus();
         onCommandResult({ id: command.id, ok: true, batchRunId: command.batchRunId, targetTabId: command.targetTabId });
       })
       .catch((error) => {
-        terminal?.writeln(`\r\n\x1b[31m命令发送失败：${String(error)}\x1b[0m`);
+        if (connectionIdRef.current === connectionId) terminal?.writeln(`\r\n\x1b[31m命令发送失败：${String(error)}\x1b[0m`);
         onCommandResult({ id: command.id, ok: false, error: String(error), batchRunId: command.batchRunId, targetTabId: command.targetTabId });
       });
-  }, [command, connectionEpoch, onCommandResult]);
+  }, [command, onCommandResult]);
 
   useEffect(() => {
     const terminal = terminalRef.current;
     if (!terminal) return;
-    terminal.options.fontFamily = preferences.useSessionTerminalFont
-      ? session.terminal.fontFamily?.trim() || preferences.terminalFontFamily
-      : preferences.terminalFontFamily;
+    let cancelled = false;
+    const { terminalFontWeight, terminalFontWeightBold } = preferences;
+    const loadFaces = async () => {
+      // xterm paints regular, bold, italic and bold italic text into its glyph
+      // atlas. Request both Latin and Chinese before the first measurement.
+      const loads = [];
+      for (const weight of new Set([terminalFontWeight, terminalFontWeightBold])) {
+        for (const style of ["normal", "italic"]) {
+          loads.push(document.fonts.load(`${style} ${weight} 16px ${fontFamily}`, "W中"));
+        }
+      }
+      await Promise.allSettled(loads);
+      if (cancelled || terminalRef.current !== terminal) return;
+      terminal.options.fontWeight = terminalFontWeight;
+      terminal.options.fontWeightBold = terminalFontWeightBold;
+      terminal.options.fontFamily = fontFamily;
+      terminal.clearTextureAtlas();
+      if (visibleRef.current) fitAddonRef.current?.fit();
+    };
+    void loadFaces();
+    return () => { cancelled = true; };
+  }, [fontFamily, preferences.terminalFontWeight, preferences.terminalFontWeightBold, session.id, session.updatedAt]);
+
+  useEffect(() => {
+    const terminal = terminalRef.current;
+    if (!terminal) return;
     const nextFontSize = preferences.useSessionTerminalFont
       ? session.terminal.fontSize || preferences.terminalFontSize
       : preferences.terminalFontSize;
     currentFontSizeRef.current = nextFontSize;
     terminal.options.fontSize = nextFontSize;
     terminal.options.lineHeight = preferences.terminalLineHeight;
-    terminal.options.fontWeight = preferences.terminalFontWeight;
-    terminal.options.fontWeightBold = preferences.terminalFontWeightBold;
     terminal.options.scrollback = preferences.useSessionTerminalScrollback
       ? session.terminal.scrollbackLines
       : preferences.terminalScrollbackLines;
     terminal.options.theme = resolveTerminalTheme(session.terminal.theme, preferences.theme, preferences.terminalTheme);
     window.requestAnimationFrame(() => { if (visibleRef.current) fitAddonRef.current?.fit(); });
-  }, [preferences.terminalFontFamily, preferences.terminalFontSize, preferences.terminalLineHeight, preferences.terminalFontWeight, preferences.terminalFontWeightBold, preferences.terminalScrollbackLines, preferences.theme, preferences.terminalTheme, preferences.useSessionTerminalFont, preferences.useSessionTerminalScrollback, session.terminal.fontFamily, session.terminal.fontSize, session.terminal.scrollbackLines, session.terminal.theme]);
+  }, [preferences.terminalFontSize, preferences.terminalLineHeight, preferences.terminalScrollbackLines, preferences.theme, preferences.terminalTheme, preferences.useSessionTerminalFont, preferences.useSessionTerminalScrollback, session.terminal.fontSize, session.terminal.scrollbackLines, session.terminal.theme]);
 
   useEffect(() => {
     rescheduleOutputRef.current?.();
@@ -1395,15 +1474,16 @@ export function TerminalPane({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focused, preferences.confirmMultiLinePaste, preferences.terminalFontSize, preferences.useSessionTerminalFont, session.name, session.terminal.fontSize]);
 
-  const submitAuthChallenge = async () => {
-    if (!authChallenge || !connectionIdRef.current) return;
-    try {
-      await api.terminalRespondAuth(connectionIdRef.current, authChallenge.challengeId, authResponses);
-      setAuthChallenge(null);
-      setAuthResponses([]);
-    } catch (error) {
-      setConnectionError(`认证响应发送失败：${String(error)}`);
+  const answerAuth = async (answers: string[] | null) => {
+    const id = connectionIdRef.current;
+    if (!authChallenge || !id) throw new Error("SSH 连接尚未就绪");
+    if (answers === null) {
+      reconnectAllowedRef.current = false;
+      await api.disconnectTerminal(id);
+    } else {
+      await api.terminalRespondAuth(id, authChallenge.challengeId, answers);
     }
+    setAuthChallenge(current => current?.challengeId === authChallenge.challengeId ? null : current);
   };
 
   const terminalTools = (): ContextMenuItem[] => {
@@ -1416,6 +1496,12 @@ export function TerminalPane({
         { label: "AI 分析选中的报错", icon: <Activity />, onClick: () => requestAiContext("diagnose") },
       ] : []),
       { label: "查找终端内容", icon: <Search />, shortcut: IS_MACOS ? "⌘F" : "Ctrl+Shift+F", separatorBefore: selected > 0, onClick: openTerminalSearch },
+      { label: "本地命令输入", icon: <Keyboard />, onClick: () => {
+        const owner = connectionIdRef.current;
+        if (!owner || authChallenge) { setConnectionNotice("请先连接 SSH 终端。"); return; }
+        setLocalInputOwner(owner);
+        hostRef.current?.parentElement?.querySelector<HTMLInputElement>(".local-command-input input")?.focus();
+      } },
       { label: "命令建议", icon: <Sparkles />, shortcut: IS_MACOS ? "⌘⇧Space" : preferences.terminalShortcutMode !== "remote-first" ? "Ctrl+Shift+Space" : undefined, onClick: openCommandSuggestions },
       { label: "命令执行记录", icon: <History />, onClick: () => setExecutionsVisible(true) },
       { label: "放大字号", icon: <Plus />, shortcut: IS_MACOS ? "⌘+" : "Ctrl+Shift+=", separatorBefore: true, onClick: () => applyTerminalFontSize(currentFontSizeRef.current + 1) },
@@ -1428,7 +1514,7 @@ export function TerminalPane({
 
   return (
     <div
-      className={`terminal-pane ${visible ? "visible" : "hidden"} ${focused ? "focused" : ""}`}
+      className={`terminal-pane ${visible ? "visible" : "hidden"} ${focused ? "focused" : ""}${localInputOwner ? " has-local-input" : ""}`}
       style={{ "--xsh-terminal-background": resolveTerminalTheme(session.terminal.theme, preferences.theme, preferences.terminalTheme).background } as CSSProperties}
       onPointerDownCapture={() => onFocus?.()}
     >
@@ -1458,27 +1544,9 @@ export function TerminalPane({
         </div>
       )}
       {authChallenge && (
-        <div className="auth-challenge" role="dialog" aria-modal="true">
-          <div className="auth-challenge-card">
-            <strong>SSH 认证验证</strong>
-            <span>服务器需要额外的交互式认证，请输入后继续。</span>
-            {authChallenge.prompts.map((prompt, index) => (
-              <label key={`${authChallenge.challengeId}:${index}`}>
-                <span>{prompt.prompt || `验证项 ${index + 1}`}</span>
-                <input
-                  autoFocus={index === 0}
-                  type={prompt.echo ? "text" : "password"}
-                  value={authResponses[index] ?? ""}
-                  onChange={(event) => setAuthResponses((current) => current.map((value, itemIndex) => itemIndex === index ? event.target.value : value))}
-                  onKeyDown={(event) => { if (event.key === "Enter") void submitAuthChallenge(); }}
-                />
-              </label>
-            ))}
-            <div className="auth-challenge-actions">
-              <button className="secondary-button" onClick={() => { setAuthChallenge(null); setAuthResponses([]); }}>取消</button>
-              <button className="primary-button" onClick={() => void submitAuthChallenge()}>继续认证</button>
-            </div>
-          </div>
+        <div className="auth-challenge" role="dialog" aria-modal="true" aria-label="SSH 认证">
+          <AuthChallengeForm key={authChallenge.challengeId} challenge={authChallenge}
+            disabled={!connectionIdForUi} onAnswer={answerAuth} />
         </div>
       )}
       {searchVisible && (
@@ -1511,6 +1579,14 @@ export function TerminalPane({
         </div>
       )}
       <div className="xterm-host" ref={hostRef} />
+      {localInputOwner && localInputOwner === connectionIdForUi && !authChallenge && (
+        <LocalCommandInput key={localInputOwner} host={`${session.username}@${session.host}`}
+          onClose={() => { setLocalInputOwner(null); terminalRef.current?.focus(); }}
+          onSend={line => {
+            if (!visible || !focused || !sendLocalLine.current) return Promise.reject(new Error("请先切回此终端。"));
+            return sendLocalLine.current(localInputOwner, line);
+          }} />
+      )}
       {visible && focused && !authChallenge && (
         <TerminalCommandSuggestions
           ref={suggestionsRef}

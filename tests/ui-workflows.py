@@ -83,6 +83,99 @@ with sync_playwright() as playwright:
         page.clock.fast_forward(600)
         assert page.evaluate("window.__qa.acknowledgements") == before + [{"id": "ssh-2", "bytes": 1024}]
 
+    def block_external_requests(page):
+        page.route("**/*", lambda route: route.continue_()
+                   if route.request.url.startswith(args.url.rstrip("/") + "/") else route.abort())
+
+    def bundled_fonts(page):
+        block_external_requests(page)
+        page.reload()
+
+        def expect_loaded(family):
+            page.wait_for_function("""family => [...document.fonts].some(face =>
+              face.family.replaceAll('"', '') === family && face.status === 'loaded')""", arg=family)
+
+        family = page.get_by_role("combobox", name="界面字体", exact=True)
+        ui_preview = page.locator(".font-preview")
+        expect_loaded("XSH Noto Sans SC")
+        family.select_option(value=family.locator("option").filter(has_text="思源宋体").get_attribute("value"))
+        page.get_by_role("slider", name="界面字号").press("End")
+        expect_loaded("XSH Noto Serif SC")
+        expect(ui_preview).to_have_css("font-size", "18px")
+        page.get_by_role("button", name="终端", exact=True).click()
+        mono = page.get_by_role("combobox", name="等宽字体", exact=True)
+        expect_loaded("XSH JetBrains Mono")
+        mono.select_option(value=mono.locator('option[value*="XSH Source Code Pro"]').get_attribute("value"))
+        page.get_by_role("slider", name="终端字号").press("Home")
+        expect_loaded("XSH Source Code Pro")
+        page.get_by_role("button", name="保存并应用").click()
+        page.reload()
+        expect_loaded("XSH Noto Serif SC")
+        expect(ui_preview).to_have_css("font-size", "18px")
+        assert "XSH Noto Serif SC" in family.input_value()
+        page.get_by_role("button", name="终端", exact=True).click()
+        assert "XSH Source Code Pro" in mono.input_value()
+        expect(page.get_by_label("终端外观预览")).to_have_css("font-size", "12px")
+
+    def monaco_fonts(page):
+        block_external_requests(page)
+        page.evaluate("""() => localStorage.setItem('xsh.preferences.v1', JSON.stringify({
+            terminalFontFamily: '"Monaco", "SFMono-Regular", Menlo, Consolas, monospace'
+        }))""")
+        page.reload()
+        terminal_settings = page.get_by_role("button", name="终端", exact=True)
+        terminal_settings.click()
+        mono = page.get_by_role("combobox", name="等宽字体", exact=True)
+        expect(mono.locator("option:checked")).to_have_text("Monaco")
+        meslo = '"XSH Meslo LG S", "XSH Noto Sans SC", monospace'
+        assert mono.input_value() == '"Monaco", ' + meslo
+
+        cdp = page.context.new_cdp_session(page)
+        cdp.send("DOM.enable")
+        cdp.send("CSS.enable")
+        sample_selector = ".terminal-font-preview .success"
+
+        def expect_faces(latin_name, bundled, weight=400, style="normal"):
+            # Use the family inherited from the actual settings preview.
+            page.locator(sample_selector).evaluate("""async (el, [weight, style]) => {
+                el.textContent = 'Q中';
+                el.style.fontWeight = weight;
+                el.style.fontStyle = style;
+                const family = getComputedStyle(el).fontFamily;
+                await document.fonts.load(style + ' ' + weight + ' 16px ' + family, el.textContent);
+                el.getBoundingClientRect();
+            }""", [weight, style])
+            root = cdp.send("DOM.getDocument")["root"]["nodeId"]
+            node = cdp.send("DOM.querySelector", {"nodeId": root, "selector": sample_selector})["nodeId"]
+            faces = cdp.send("CSS.getPlatformFontsForNode", {"nodeId": node})["fonts"]
+            assert any(f["postScriptName"] == latin_name and f["isCustomFont"] == bundled for f in faces), (
+                f"Expected {latin_name} (bundled={bundled}) at {weight} {style}, got {faces}"
+            )
+            # Chromium may append a weight suffix for Noto's variable instances.
+            assert any(f["postScriptName"].startswith("NotoSansSC") and f["isCustomFont"] for f in faces), (
+                f"Expected bundled Noto Sans SC at {weight} {style}, got {faces}"
+            )
+
+        has_monaco = page.evaluate("""() => new FontFace('Check Monaco', 'local("Monaco")')
+            .load().then(() => true, () => false)""")
+        expect_faces("Monaco" if has_monaco else "MesloLGS-Regular", bundled=not has_monaco)
+
+        # Model a missing first family without depending on the host's installed
+        # fonts. Keep the rest of the production Monaco stack unchanged.
+        absent = '"XSH Regression Missing Monaco",' + mono.input_value().split(",", 1)[1]
+        mono.select_option("custom")
+        page.get_by_role("textbox", name="自定义字体名称").fill(absent)
+        for weight, style, face in [(400, "normal", "Regular"), (700, "normal", "Bold"),
+                                    (400, "italic", "Italic"), (700, "italic", "BoldItalic")]:
+            expect_faces("MesloLGS-" + face, bundled=True, weight=weight, style=style)
+
+        mono.select_option(meslo)
+        page.get_by_role("button", name="保存并应用").click()
+        page.reload()
+        terminal_settings.click()
+        expect(mono).to_have_value(meslo)
+        expect_faces("MesloLGS-Regular", bundled=True)
+
     def themes(page):
         for theme in ["white", "black"]:
             page.locator(f'.theme-choice:has(input[value="{theme}"])').click()
@@ -323,6 +416,187 @@ with sync_playwright() as playwright:
         expect(divider).to_have_attribute("aria-orientation", "horizontal")
         assert page.evaluate("window.__qa.connections") == 2
 
+    def ordered_terminal_input(page):
+        page.evaluate("""async () => {
+            const {api} = await import('/src/api.ts');
+            const open = api.connectTerminal, channels = new Map();
+            window.__inputTrace = {writes:[], hold:true,
+                drop: id => channels.get(id).onmessage({type:'stateChanged', payload:'disconnected'})};
+            api.connectTerminal = async (...args) => {
+                const id = await open(...args); channels.set(id,args[3]); return id;
+            };
+            api.terminalWrite = (id, text) => {
+                const trace = window.__inputTrace; trace.writes.push([id,text]);
+                if (!trace.hold) return Promise.resolve();
+                trace.hold=false;
+                return new Promise(resolve => { trace.release=resolve; });
+            };
+        }""")
+        page.get_by_placeholder("搜索会话…").fill("验收主机")
+        page.locator(".session-sidebar .session-row").filter(has_text="验收主机").first.dblclick()
+        expect(page.locator(".terminal-tab .connection-dot.connected")).to_have_count(1)
+        terminal = page.locator(".terminal-pane.focused .xterm-helper-textarea")
+        terminal.focus()
+        page.keyboard.type("a")
+        page.wait_for_function("window.__inputTrace.writes.length === 1")
+        long_text = "bc" * 3000
+        page.keyboard.insert_text(long_text)
+        page.keyboard.press("Enter")
+        # Two paints pass the 8 ms coalescing window while the first IPC is blocked.
+        page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        assert page.evaluate("window.__inputTrace.writes") == [["ssh-1", "a"]]
+        page.evaluate("window.__inputTrace.release()")
+        page.wait_for_function("window.__inputTrace.writes.map(x=>x[1]).join('').endsWith('\\r')")
+        assert page.evaluate("window.__inputTrace.writes.map(x=>x[1]).join('')") == "a" + long_text + "\r"
+        page.evaluate("window.__inputTrace.hold = true")
+        page.keyboard.type("z")
+        page.wait_for_function("window.__inputTrace.writes.at(-1)[1] === 'z'")
+        page.keyboard.insert_text("OLD" * 2000)
+        page.keyboard.press("Enter")
+        page.evaluate("window.__inputTrace.drop('ssh-1')")
+        page.wait_for_function("window.__qa.connections >= 2")
+        expect(page.locator(".terminal-tab .connection-dot.connected")).to_have_count(1)
+        terminal.focus()
+        page.keyboard.type("n")
+        page.wait_for_function("window.__inputTrace.writes.some(x=>x[0] === 'ssh-2' && x[1] === 'n')")
+        page.evaluate("window.__inputTrace.release()")
+        page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        writes = page.evaluate("window.__inputTrace.writes")
+        assert [data for connection,data in writes if connection=="ssh-2"] == ["n"]
+        assert "".join(data for connection,data in writes if connection=="ssh-1") == "a" + long_text + "\rz"
+
+    def local_command_input(page):
+        page.evaluate("""async () => {
+            const { api } = await import('/src/api.ts');
+            const connect = api.connectTerminal;
+            const channels = new Map(), writes = [];
+            let pending;
+            api.connectTerminal = async (...args) => {
+                const id = await connect(...args);
+                channels.set(id, args[3]);
+                return id;
+            };
+            api.terminalWrite = (id, text) => {
+                writes.push([id, text]);
+                return new Promise((resolve, reject) => {pending = {resolve, reject};});
+            };
+            window.__localInput = {
+                writes, ack: () => pending.resolve(), fail: () => pending.reject('offline'),
+                drop: id => channels.get(id).onmessage({type: 'stateChanged', payload: 'disconnected'}),
+            };
+        }""")
+        def connect(name):
+            page.get_by_placeholder("搜索会话…").fill(name)
+            page.locator(".session-sidebar .session-row").filter(has_text=name).first.dblclick()
+        def open_input():
+            page.get_by_role("button", name="终端操作", exact=True).click()
+            page.get_by_role("menuitem", name="本地命令输入", exact=True).click()
+        def writes():
+            return page.evaluate("window.__localInput.writes")
+        connect("验收主机")
+        expect(page.locator(".terminal-tab .connection-dot.connected")).to_have_count(1)
+        open_input()
+        field = page.get_by_role("textbox", name="本地命令草稿")
+        expect(field).to_be_focused()
+        command = r"printf 'xsh-local-test\n'"
+        field.press_sequentially(command)
+        expect(field).to_have_value(command)
+        field.evaluate("""el => el.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Enter', isComposing: true, bubbles: true, cancelable: true,
+        }))""")
+        assert writes() == []
+        field.press("Enter")
+        field.press("Enter")
+        assert writes() == [["ssh-1", command + "\r"]]
+        # IPC and remote echo are stalled. Editing the next line is entirely local.
+        field.fill("next-line")
+        field.press("End")
+        field.press_sequentially("-now")
+        expect(field).to_have_value("next-line-now")
+        assert len(writes()) == 1
+        page.evaluate("window.__localInput.ack()")
+        expect(page.get_by_role("button", name="发送", exact=True)).to_be_enabled()
+        expect(field).to_have_value("next-line-now")
+        connect("归档主机 11")
+        expect(page.locator(".terminal-tab .connection-dot.connected")).to_have_count(2)
+        expect(field).to_have_count(0)
+        open_input()
+        expect(field).to_have_value("")
+        field.fill("different-tab")
+        field.press("Enter")
+        page.evaluate("window.__localInput.fail()")
+        expect(page.get_by_role("alert")).to_contain_text("发送未确认")
+        expect(field).to_have_value("different-tab")
+        assert writes()[-1] == ["ssh-2", "different-tab\r"]
+        field.press("Escape")
+        expect(page.locator(".terminal-pane.focused .xterm-helper-textarea")).to_be_focused()
+        page.locator(".terminal-tab").filter(has_text="验收主机").click()
+        expect(field).to_have_value("next-line-now")
+        page.evaluate("window.__localInput.drop('ssh-1')")
+        expect(field).to_have_count(0)
+        expect(page.locator(".terminal-tab .connection-dot.connected")).to_have_count(2, timeout=12000)
+        open_input()
+        expect(field).to_have_value("")
+        assert len(writes()) == 2
+        assert "xsh-local-test" not in page.evaluate("JSON.stringify(localStorage)")
+
+    def batch_results(page):
+        # Drive the normal tab, confirmation and xterm OSC paths. Only the transport is simulated.
+        page.evaluate(r"""async () => {
+            const { api } = await import('/src/api.ts');
+            const open = api.connectTerminal;
+            const channels = new Map();
+            const writes = [];
+            const output = (id, text) => channels.get(id).onmessage(new TextEncoder().encode(text).buffer);
+            api.connectTerminal = async (...args) => {
+                const id = await open(...args);
+                channels.set(id, args[3]);
+                return id;
+            };
+            window.__batch = { writes, output, summary: '' };
+            Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+                writeText: async text => {window.__batch.summary = text;}
+            } });
+            api.terminalWrite = async (id, text) => {
+                writes.push([id, text]);
+                if (id === 'ssh-3') return;
+                const exit = id === 'ssh-1' ? 0 : 7;
+                output(id, '\x1b]133;C\x07' + 'report-' + id + '\r\n\x1b]133;D;' + exit + '\x07');
+            };
+        }""")
+        search = page.get_by_placeholder("搜索会话…")
+        for index, name in enumerate(["验收主机", "归档主机 11", "归档主机 12"], start=1):
+            search.fill(name)
+            page.locator(".session-sidebar .session-row").filter(has_text=name).first.dblclick()
+            expect(page.locator(".terminal-tab .connection-dot.connected")).to_have_count(index)
+        page.evaluate(r"""() => {
+            for (const id of ['ssh-1','ssh-2']) window.__batch.output(id, '\x1b]133;A\x07$ \x1b]133;B\x07');
+        }""")
+        page.wait_for_function("['ssh-1','ssh-2'].every(id => window.__qa.acknowledgements.some(a => a.id === id))")
+        page.get_by_role("menuitem", name="工具", exact=True).click()
+        page.get_by_role("menuitem", name="批量命令…").click()
+        page.get_by_placeholder("例如：uname -a").fill("uptime")
+        page.get_by_role("button", name="发送到 3 个会话").click()
+        page.get_by_role("alertdialog").get_by_role("button", name="发送", exact=True).click()
+        cards = page.locator(".batch-command-result")
+        good = cards.filter(has_text="验收主机")
+        bad = cards.filter(has_text="归档主机 11")
+        unknown = cards.filter(has_text="归档主机 12")
+        expect(good).to_have_attribute("data-exit", "0")
+        expect(bad).to_have_attribute("data-exit", "7")
+        expect(good).to_contain_text("report-ssh-1")
+        expect(bad).to_contain_text("report-ssh-2")
+        expect(unknown).to_contain_text("未知")
+        assert unknown.get_attribute("data-exit") is None
+        page.get_by_role("button", name="复制结果").click()
+        page.wait_for_function("window.__batch.summary.includes('退出码 7') && window.__batch.summary.includes('未知')")
+        page.get_by_role("button", name="选中失败会话（1）").click()
+        selected = page.locator("label.batch-command-target:has(input:checked)")
+        expect(selected).to_have_count(1)
+        expect(selected).to_contain_text("归档主机 11")
+        expect(page.get_by_role("button", name="发送到 1 个会话")).to_be_visible()
+        assert len(page.evaluate("window.__batch.writes")) == 3, "selecting failed targets must not send another command"
+
     def quick_commands(page):
         bar = page.get_by_role("region", name="快捷命令栏")
         add = bar.get_by_role("button", name="添加命令", exact=True)
@@ -385,6 +659,9 @@ with sync_playwright() as playwright:
         expect(label).to_have_value("")
         expect(command).to_have_value("")
 
+    run("PTY writes remain ordered under IPC delay and discard queued input on reconnect", "workspace-tools", ordered_terminal_input)
+    run("local command input stays responsive, bound to its connection and sends once", "workspace-tools", local_command_input)
+    run("batch output, exit codes, unknown results and explicit retry selection", "workspace-tools", batch_results)
     run("top menus fit desktop widths, support keyboard navigation and default to black", "workspace-tools", top_menus)
     run("quick commands remain available offline, persist and send to the active terminal", "workspace-tools", quick_commands)
     run("workspace palette, Linux resources, single-host split and workspace restore", "workspace-tools", workspace_tools)
@@ -398,6 +675,8 @@ with sync_playwright() as playwright:
     run("cancel pending SSH discards late connection result", "cancel-connecting", cancel_connecting)
     run("failed trust-list load can retry without closing settings", "security", retry_hosts)
     run("black/white themes persist, preview and fit desktop widths", "appearance", themes)
+    run("bundled UI and terminal fonts load and retain independent sizes", "appearance", bundled_fonts)
+    run("Monaco preset, four bundled Meslo faces and offline Chinese fallback", "appearance", monaco_fonts)
     browser.close()
 
 print(json.dumps(results, ensure_ascii=False, indent=2))

@@ -1,3 +1,5 @@
+import type { AuthChallenge } from "../types";
+import { AuthChallengeForm } from "./AuthChallengeForm";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Channel } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -52,6 +54,7 @@ import { LocalDirectoryPane } from "./LocalDirectoryPane";
 import { FileEntryList, handleFileFilterKey } from "./FileEntryList";
 
 interface SftpPanelProps {
+  terminalConnectionId?: string | null;
   session: SavedSession;
   globalTransferConcurrency: number;
   onClose: () => void;
@@ -83,7 +86,7 @@ interface UploadSlotWaiter {
   resolve: (acquired: boolean) => void;
 }
 
-export function SftpPanel({ session, globalTransferConcurrency, onClose, onToast, terminalDirectory, onOpenTerminalDirectory, onExpandedChange, expanded = false, locationRequest }: SftpPanelProps) {
+export function SftpPanel({ session, terminalConnectionId, globalTransferConcurrency, onClose, onToast, terminalDirectory, onOpenTerminalDirectory, onExpandedChange, expanded = false, locationRequest }: SftpPanelProps) {
   const submissionConcurrency = Math.min(32, Math.max(1, Math.floor(globalTransferConcurrency)));
   const [connectionId, setConnectionId] = useState<string | null>(null);
   const [path, setPath] = useState(session.initialDirectory ?? ".");
@@ -134,6 +137,8 @@ export function SftpPanel({ session, globalTransferConcurrency, onClose, onToast
   const planningEpochRef = useRef(0);
   const [planningError, setPlanningError] = useState<string | null>(null);
   const [transferConflict, setTransferConflict] = useState<TransferConflict | null>(null);
+  const [authChallenge, setAuthChallenge] = useState<AuthChallenge | null>(null);
+  const authChallengeRef = useRef<AuthChallenge | null>(null);
   const activeConnectionRef = useRef<string | null>(null);
   const pathRef = useRef(path);
   pathRef.current = path;
@@ -211,6 +216,7 @@ export function SftpPanel({ session, globalTransferConcurrency, onClose, onToast
     const connect = async () => {
       activeConnectionRef.current = null;
       setConnectionId(null);
+      setAuthChallenge(null);
       setLoading(true);
       setError(null);
       setConnectionError(null);
@@ -219,7 +225,14 @@ export function SftpPanel({ session, globalTransferConcurrency, onClose, onToast
       setHistory({ paths: [], index: -1 });
       try {
         const id = await connectSftpWithHostKeyApprovals(
-          () => api.connectSftp(session.id),
+          () => api.connectSftp(session.id, (challenge) => {
+            if (disposed) {
+              void api.respondSftpAuth(challenge.challengeId, null).catch(() => undefined);
+            } else {
+              authChallengeRef.current = challenge;
+              setAuthChallenge(challenge);
+            }
+          }, terminalConnectionId),
           async (key) => {
             if (disposed) return false;
             const endpointLabel = hostKeyEndpointLabel(key);
@@ -246,6 +259,8 @@ export function SftpPanel({ session, globalTransferConcurrency, onClose, onToast
       } catch (caught) {
         if (disposed) return;
         const message = String(caught);
+        setAuthChallenge(null);
+        authChallengeRef.current = null;
         setConnectionError(`SFTP 连接失败：${message}`);
         setLoading(false);
       }
@@ -254,6 +269,10 @@ export function SftpPanel({ session, globalTransferConcurrency, onClose, onToast
     void connect();
     return () => {
       disposed = true;
+      if (authChallengeRef.current) {
+        void api.respondSftpAuth(authChallengeRef.current.challengeId, null).catch(() => undefined);
+        authChallengeRef.current = null;
+      }
       loadEpochRef.current += 1;
       planningEpochRef.current += 1;
       planningRef.current = false;
@@ -853,6 +872,15 @@ export function SftpPanel({ session, globalTransferConcurrency, onClose, onToast
 
   return (
     <aside className="sftp-panel sftp-workspace" aria-label="远程文件">
+      {authChallenge && <div className="auth-challenge" role="dialog" aria-modal="true" aria-label="SFTP 认证">
+        <AuthChallengeForm key={authChallenge.challengeId} challenge={authChallenge} onAnswer={async (answers) => {
+          await api.respondSftpAuth(authChallenge.challengeId, answers);
+          if (authChallengeRef.current?.challengeId === authChallenge.challengeId) {
+            authChallengeRef.current = null;
+            setAuthChallenge(null);
+          }
+        }} />
+      </div>}
       <header className="sftp-header">
         <div><strong>远程文件</strong><span>{session.name}</span><span className="sftp-connection-state" data-state={connectionId ? "connected" : connectionError ? "failed" : "connecting"}>{connectionId ? "文件已连接" : connectionError ? "文件未连接" : "正在连接文件服务…"}</span></div>
         <button className="icon-button" onClick={onClose} aria-label="关闭文件面板"><X size={16} /></button>

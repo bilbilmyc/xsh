@@ -1,0 +1,63 @@
+@font-face {
+  font-family: "XSH JetBrains Mono";
+  src: url("./JetBrainsMono.ttf") format("truetype");
+  font-style: normal;
+  font-weight: 100 800;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "XSH JetBrains Mono";
+  src: url("./JetBrainsMono-Italic.ttf") format("truetype");
+  font-style: italic;
+  font-weight: 100 800;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "XSH Source Code Pro";
+  src: url("./SourceCodePro.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 200 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "XSH Source Code Pro";
+  src: url("./SourceCodePro-Italic.woff2") format("woff2");
+  font-style: italic;
+  font-weight: 200 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "XSH Meslo LG S";
+  src: url("./MesloLGS-Regular.ttf") format("truetype");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "XSH Meslo LG S";
+  src: url("./MesloLGS-Bold.ttf") format("truetype");
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "XSH Meslo LG S";
+  src: url("./MesloLGS-Italic.ttf") format("truetype");
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "XSH Meslo LG S";
+  src: url("./MesloLGS-BoldItalic.ttf") format("truetype");
+  font-style: italic;
+  font-weight: 700;
+  font-display: swap;
+}

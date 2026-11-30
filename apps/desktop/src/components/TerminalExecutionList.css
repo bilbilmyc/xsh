@@ -7,7 +7,7 @@
 .execution-note, .execution-empty { color: var(--muted); font-size: var(--font-xs); line-height: 1.6; margin: 6px 0; }
 .execution-output { margin-top: 8px; font-size: var(--font-xs); }
 .execution-output summary { cursor: pointer; color: var(--muted); }
-.execution-output pre { max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: var(--font-xs)/1.6 var(--font-mono, monospace); margin-bottom: 4px; }
+.execution-output pre { max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: var(--font-xs)/1.6 var(--mono-font); margin-bottom: 4px; }
 .execution-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
 .execution-actions button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding: 5px 7px; border: 1px solid var(--line); border-radius: 4px; background: transparent; color: var(--text); font-size: var(--font-xs); cursor: pointer; }
 .execution-actions button:disabled { opacity: .45; cursor: default; }

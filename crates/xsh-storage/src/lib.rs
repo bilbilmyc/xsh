@@ -28,6 +28,10 @@ pub enum StorageError {
     SessionNotFound(SessionId),
     #[error("session group not found: {0}")]
     GroupNotFound(GroupId),
+    #[error("确认期间 {host}:{port} 的已信任主机密钥已变化，请重新核对指纹")]
+    ConflictingHostKey { host: String, port: u16 },
+    #[error("{0}")]
+    InvalidImport(String),
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
@@ -358,9 +362,19 @@ impl SessionRepository {
         Ok(())
     }
 
+    /// Record a TOFU decision without ever replacing a different key saved by
+    /// another prompt while the user was reviewing this fingerprint.
+    pub fn trust_first_host_key(&self, host: KnownHost) -> Result<()> {
+        self.write_known_host(host, false)
+    }
+
     pub fn save_known_host(&self, host: KnownHost) -> Result<()> {
+        self.write_known_host(host, true)
+    }
+
+    fn write_known_host(&self, host: KnownHost, allow_replacement: bool) -> Result<()> {
         let connection = self.connection()?;
-        connection.execute(
+        let written = connection.execute(
             "INSERT INTO known_hosts
              (host, port, key_type, fingerprint, public_key, first_seen, last_seen)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -368,7 +382,10 @@ impl SessionRepository {
                key_type = excluded.key_type,
                fingerprint = excluded.fingerprint,
                public_key = excluded.public_key,
-               last_seen = excluded.last_seen",
+               last_seen = excluded.last_seen
+             WHERE ?8 OR (known_hosts.key_type=excluded.key_type
+                          AND known_hosts.fingerprint=excluded.fingerprint
+                          AND known_hosts.public_key=excluded.public_key)",
             params![
                 host.host,
                 host.port,
@@ -377,8 +394,15 @@ impl SessionRepository {
                 host.public_key,
                 host.first_seen.to_rfc3339(),
                 host.last_seen.to_rfc3339(),
+                allow_replacement,
             ],
         )?;
+        if written == 0 {
+            return Err(StorageError::ConflictingHostKey {
+                host: host.host,
+                port: host.port,
+            });
+        }
         Ok(())
     }
 
@@ -388,6 +412,99 @@ impl SessionRepository {
             bundle.known_hosts = self.list_known_hosts()?;
         }
         Ok(bundle)
+    }
+
+    /// Copy groups, sessions and related vault data together. Imported
+    /// workspaces refer to the source session IDs, hence the explicit map.
+    pub fn import_bundle(
+        &self,
+        bundle: SessionBundle,
+        request_id: Uuid,
+        digest: &str,
+        related: impl FnOnce(
+            &rusqlite::Transaction<'_>,
+            &HashMap<SessionId, SessionId>,
+        ) -> Result<String>,
+    ) -> Result<String> {
+        let mut connection = self.connection()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(summary) = import_receipt(&transaction, request_id, digest)? {
+            return Ok(summary);
+        }
+        transaction.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+        let groups: HashMap<_, _> = bundle
+            .groups
+            .iter()
+            .map(|g| (g.id, Uuid::new_v4()))
+            .collect();
+        let mut sessions = HashMap::new();
+        if groups.len() != bundle.groups.len() {
+            return Err(StorageError::InvalidImport(
+                "会话包中存在重复目录 ID".into(),
+            ));
+        }
+        let group_id = |id: Option<GroupId>| -> Result<Option<String>> {
+            id.map(|id| {
+                groups
+                    .get(&id)
+                    .map(Uuid::to_string)
+                    .ok_or(StorageError::GroupNotFound(id))
+            })
+            .transpose()
+        };
+        for group in bundle.groups {
+            transaction.execute("INSERT INTO session_groups (id,parent_id,name,color,sort_order,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![groups[&group.id].to_string(), group_id(group.parent_id)?, group.name.trim(), group.color,
+                    group.sort_order, group.created_at.to_rfc3339(), group.updated_at.to_rfc3339()])?;
+        }
+        for mut session in bundle.sessions {
+            let new_id = Uuid::new_v4();
+            if sessions.insert(session.id, new_id).is_some() {
+                return Err(StorageError::InvalidImport(
+                    "会话包中存在重复会话 ID".into(),
+                ));
+            }
+            session.id = new_id;
+            session.group_id = session
+                .group_id
+                .map(|id| {
+                    groups
+                        .get(&id)
+                        .copied()
+                        .ok_or(StorageError::GroupNotFound(id))
+                })
+                .transpose()?;
+            insert_session(&transaction, &session)?;
+            replace_tags(&transaction, session.id, &normalize_tags(session.tags))?;
+        }
+        let result = related(&transaction, &sessions)?;
+        transaction.execute(
+            "INSERT INTO session_import_receipts VALUES (?1, ?2, ?3)",
+            params![request_id.to_string(), digest, &result],
+        )?;
+        transaction.commit()?;
+        Ok(result)
+    }
+
+    pub fn session_import_receipt(&self, request_id: Uuid, digest: &str) -> Result<Option<String>> {
+        let connection = self.connection()?;
+        import_receipt(&connection, request_id, digest)
+    }
+
+    pub fn pending_session_restores(&self) -> Result<Vec<(String, String)>> {
+        let connection = self.connection()?;
+        let mut query = connection
+            .prepare("SELECT id, payload FROM pending_session_restores ORDER BY rowid")?;
+        Ok(query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn finish_session_restore(&self, id: &str) -> Result<()> {
+        self.connection()?
+            .execute("DELETE FROM pending_session_restores WHERE id = ?1", [id])?;
+        Ok(())
     }
 
     pub fn list_known_hosts(&self) -> Result<Vec<KnownHost>> {
@@ -424,6 +541,26 @@ impl SessionRepository {
             .query_map(params![session.id.to_string()], |row| row.get(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(session)
+    }
+}
+
+fn import_receipt(
+    connection: &Connection,
+    request_id: Uuid,
+    digest: &str,
+) -> Result<Option<String>> {
+    let row: Option<(String, String)> = connection
+        .query_row(
+            "SELECT digest,summary FROM session_import_receipts WHERE request_id = ?1",
+            [request_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match row {
+        Some((previous, _)) if previous != digest => Err(StorageError::InvalidImport(
+            "导入请求对应的文件已更换，请重新打开导入对话框".into(),
+        )),
+        _ => Ok(row.map(|(_, summary)| summary)),
     }
 }
 
@@ -715,6 +852,39 @@ fn to_sql_error(error: impl std::error::Error + Send + Sync + 'static) -> rusqli
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_rolls_back_groups_sessions_and_related_rows_together() {
+        let source = SessionRepository::in_memory().unwrap();
+        let group = source
+            .create_group(SessionGroupDraft {
+                name: "Ops".into(),
+                parent_id: None,
+                color: None,
+                sort_order: 0,
+            })
+            .unwrap();
+        source.create_session(draft(Some(group.id))).unwrap();
+        let target = SessionRepository::in_memory().unwrap();
+        let result = target.import_bundle(
+            source.export_bundle(false).unwrap(),
+            Uuid::new_v4(),
+            "test",
+            |tx, _| {
+                tx.execute(
+                    "INSERT INTO pending_session_restores VALUES ('test','test')",
+                    [],
+                )?;
+                Err(StorageError::InvalidImport(
+                    "simulated vault write failure".into(),
+                ))
+            },
+        );
+        assert!(result.is_err());
+        assert!(target.list_groups().unwrap().is_empty());
+        assert!(target.list_sessions().unwrap().is_empty());
+        assert!(target.pending_session_restores().unwrap().is_empty());
+    }
 
     fn draft(group_id: Option<GroupId>) -> SessionDraft {
         SessionDraft {
@@ -1119,6 +1289,37 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(known.fingerprint, "SHA256:second");
+    }
+
+    #[test]
+    fn pending_first_trust_decisions_compare_with_the_key_that_won() {
+        let repo = SessionRepository::in_memory().unwrap();
+        let now = Utc::now();
+        let first = KnownHost {
+            host: "two-prompts.test".into(),
+            port: 2202,
+            key_type: "ssh-ed25519".into(),
+            fingerprint: "SHA256:first".into(),
+            public_key: "ssh-ed25519 first".into(),
+            first_seen: now,
+            last_seen: now,
+        };
+        let changed = KnownHost {
+            fingerprint: "SHA256:other".into(),
+            public_key: "ssh-ed25519 other".into(),
+            ..first.clone()
+        };
+        repo.trust_first_host_key(first.clone()).unwrap();
+        repo.trust_first_host_key(first.clone()).unwrap();
+        assert!(matches!(
+            repo.trust_first_host_key(changed),
+            Err(StorageError::ConflictingHostKey { .. })
+        ));
+        let saved = repo
+            .find_known_host(&first.host, first.port)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved, first);
     }
 
     #[test]

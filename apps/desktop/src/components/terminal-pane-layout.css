@@ -60,3 +60,17 @@
 }
 
 .terminal-tools-menu .context-menu-item.separator { border-color: var(--line-soft); }
+
+.terminal-pane.has-local-input { display: flex; flex-direction: column; }
+.terminal-pane.has-local-input > .xterm-host { flex: 1; height: auto; }
+.local-command-input {
+  flex: none; display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: end; gap: 3px 6px; padding: 6px 8px;
+  border-top: 1px solid var(--line); color: var(--text); background: var(--panel);
+}
+.local-command-input label { display: grid; min-width: 0; gap: 2px; }
+.local-command-input label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: var(--font-xs); }
+.local-command-input input { width: 100%; height: 29px; padding: 2px 7px; font-family: var(--mono-font); }
+.local-command-input button { align-self: end; height: 29px; }
+.local-command-input small { grid-column: 1 / -1; color: var(--muted); font-size: var(--font-xs); }
+.local-command-input small[role="alert"] { color: var(--red); }

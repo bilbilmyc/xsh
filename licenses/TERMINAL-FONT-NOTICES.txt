@@ -1,0 +1,12 @@
+XSH bundles unmodified upright and italic variable fonts from these releases.
+
+JetBrains Mono 2.304
+Upstream release https://github.com/JetBrains/JetBrainsMono/releases/tag/v2.304
+Source files https://github.com/JetBrains/JetBrainsMono/tree/cd5227bd1f61dff3bbd6c814ceaf7ffd95e947d9/fonts/variable
+JetBrainsMono[wght].ttf and JetBrainsMono-Italic[wght].ttf are distributed as
+JetBrainsMono.ttf and JetBrainsMono-Italic.ttf. See JetBrainsMono-OFL.txt.
+
+Adobe Source Code Pro Variable 1.026
+Source files https://github.com/adobe-fonts/source-code-pro/tree/803b7e23ec97ae58b6232ea76519a76d428ba268/WOFF2/VF
+SourceCodeVF-Upright.ttf.woff2 and SourceCodeVF-Italic.ttf.woff2 are distributed
+as SourceCodePro.woff2 and SourceCodePro-Italic.woff2. See SourceCodePro-OFL.txt.

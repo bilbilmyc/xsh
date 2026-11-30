@@ -204,6 +204,20 @@ impl LocalCredentialStore {
 
     /// Import credentials carried by an encrypted session export.
     pub fn import_selected(&self, records: &[CredentialRecord]) -> Result<BackupImportSummary> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let summary = self.import_selected_in_transaction(&transaction, records)?;
+        transaction.commit()?;
+        Ok(summary)
+    }
+
+    /// Session metadata and vault records share one database. The caller
+    /// supplies its transaction so failed imports cannot leave orphaned secrets.
+    pub fn import_selected_in_transaction(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+        records: &[CredentialRecord],
+    ) -> Result<BackupImportSummary> {
         let mut encrypted_records = Vec::with_capacity(records.len());
         for record in records {
             if record.credential_ref.trim().is_empty() || record.secret.is_empty() {
@@ -216,8 +230,6 @@ impl LocalCredentialStore {
             ));
         }
 
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction()?;
         let mut overwritten = 0;
         for (credential_ref, kind, (nonce, ciphertext)) in encrypted_records {
             let existed: bool = transaction.query_row(
@@ -242,7 +254,6 @@ impl LocalCredentialStore {
             )?;
             overwritten += usize::from(existed);
         }
-        transaction.commit()?;
         Ok(BackupImportSummary {
             imported: records.len(),
             overwritten,
