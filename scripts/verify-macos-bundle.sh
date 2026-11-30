@@ -46,8 +46,8 @@ mounted=0
 node "$script_dir/verify-macos-bundle.mjs" "$app_path"
 codesign --verify --deep --strict "$app_path"
 executable=$(/usr/libexec/PlistBuddy -c "Print CFBundleExecutable" "$app_path/Contents/Info.plist")
-lipo -verify_arch "$(uname -m)" "$app_path/Contents/MacOS/$executable"
-lipo -verify_arch "$(uname -m)" "$app_path/Contents/Frameworks/libxsh-rdp-native.dylib"
+lipo "$app_path/Contents/MacOS/$executable" -verify_arch "$(uname -m)"
+lipo "$app_path/Contents/Frameworks/libxsh-rdp-native.dylib" -verify_arch "$(uname -m)"
 # Launch the copy installed from the DMG, away from Cargo's build libraries.
 env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH \
   "$app_path/Contents/MacOS/$executable" >"$verification_dir/launch.log" 2>&1 &
