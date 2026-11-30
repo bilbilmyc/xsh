@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { CheckCircle2, Download, LoaderCircle, RefreshCw } from "lucide-react";
 import { version } from "../../package.json";
-import { checkForUpdates, downloadUpdate, installUpdate, useAppUpdate } from "../app-updates";
+import { checkForUpdates, downloadUpdate, installUpdate, isLinuxPackage, useAppUpdate } from "../app-updates";
 import { IS_MACOS } from "../platform";
 import { confirmDialog } from "./DialogHost";
 import "./AppUpdateSettings.css";
@@ -12,7 +12,8 @@ export function AppUpdateSettings() {
   const [confirming, setConfirming] = useState(false);
   const busy = ["checking", "downloading", "installing"].includes(phase);
   const percent = progress ? Math.min(100, Math.floor(progress.downloaded / progress.total * 100)) : 0;
-  const installLabel = IS_MACOS ? "退出并打开安装包" : "退出并安装";
+  const linuxPackage = isLinuxPackage(info?.downloadName);
+  const installLabel = linuxPackage ? "打开安装包目录" : IS_MACOS ? "退出并打开安装包" : "退出并安装";
   const automaticInstall = !IS_MACOS && info?.downloadName?.endsWith("-setup.exe");
 
   useEffect(() => {
@@ -24,6 +25,10 @@ export function AppUpdateSettings() {
     installPending.current = true;
     setConfirming(true);
     try {
+      if (linuxPackage) {
+        await installUpdate();
+        return;
+      }
       if (!await confirmDialog({
         title: IS_MACOS ? "打开更新安装包" : "安装 XSH 更新",
         message: `XSH 将退出并断开当前连接，请先保存远程编辑内容。${IS_MACOS ? "安装包打开后，将 XSH 拖入「应用程序」替换旧版本。" : automaticInstall ? "随后显示安装进度，直接覆盖更新，无需先卸载；会话和设置会保留，成功后自动重新打开 XSH。" : "安装程序启动后，按提示完成安装，再重新打开 XSH。"}`,
@@ -38,7 +43,7 @@ export function AppUpdateSettings() {
 
   const status = phase === "checking" ? "正在检查更新…"
     : phase === "downloading" ? (percent === 100 ? "下载完成，正在校验安装包…" : "正在下载更新…")
-    : phase === "installing" ? "正在校验并启动安装程序…"
+    : phase === "installing" ? (linuxPackage ? "正在校验安装包并打开目录…" : "正在校验并启动安装程序…")
     : phase === "ready" ? "安装包已下载并通过 SHA-256 校验。"
     : phase === "current" ? (info?.latestVersion ? "当前已是最新版本。" : "暂时还没有正式发布版本。")
     : phase === "available" ? `发现新版本 v${info?.latestVersion}`
@@ -90,7 +95,9 @@ export function AppUpdateSettings() {
             </button>
           )}
         </div>
-        <p className="app-update-hint">下载期间可继续使用 XSH，关闭设置后下载仍会继续。{automaticInstall ? "确认安装后会显示进度，成功后自动重新打开 XSH，无需手动卸载。" : "安装前会提示退出应用。"}</p>
+        <p className="app-update-hint">{linuxPackage
+          ? <>在下载目录执行 <code>{info?.downloadName?.endsWith(".rpm") ? "sudo dnf" : "sudo apt"} install ./{info?.downloadName}</code>，安装完成后重新打开 XSH。</>
+          : <>下载期间可继续使用 XSH，关闭设置后下载仍会继续。{automaticInstall ? "确认安装后会显示进度，成功后自动重新打开 XSH，无需手动卸载。" : "安装前会提示退出应用。"}</>}</p>
       </div>
       {info?.releaseNotes && (
         <div className="app-update-release-notes">

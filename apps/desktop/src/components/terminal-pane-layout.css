@@ -22,6 +22,15 @@
 .terminal-stage .terminal-connection-error,
 .terminal-stage .terminal-connection-notice { top: 6px; }
 
+.terminal-connection-notice .wsl-reopen {
+  pointer-events: auto;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 .context-menu.terminal-tools-menu {
   width: max-content;
   min-width: 232px;

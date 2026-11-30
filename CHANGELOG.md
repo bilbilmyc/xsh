@@ -1,5 +1,25 @@
 # 更新记录
 
+## v0.4.0 — 0.4.0（2026-11-30）
+
+### 安装包与系统要求
+
+| 桌面平台 | x64 | ARM64 |
+| --- | --- | --- |
+| Windows | `x64-setup.exe` 或 x64 MSI | `arm64-setup.exe` 或 ARM64 MSI |
+| macOS | `x86_64.dmg`（Intel） | `aarch64.dmg`（Apple Silicon） |
+| Ubuntu | `amd64.deb` | `arm64.deb` |
+| Rocky Linux | `x86_64.rpm` | `aarch64.rpm` |
+
+**Linux 桌面最低支持 Ubuntu 22.04 或 Rocky Linux 10。Ubuntu 20.04 及更早版本、Rocky Linux 9 及更早版本均不支持。** Rocky 10 安装前需启用 EPEL，安装 RPM 时启用 CRB，以获取 WebKitGTK 4.1 及其依赖。此要求适用于运行 XSH 的桌面电脑。
+
+### 本版变化
+
+- 在会话侧栏或「文件 → 从 SSH 配置导入」预览 OpenSSH 主机，支持嵌套 Include、主机别名、密钥和跳板。Windows 读取 `%USERPROFILE%\.ssh\config`，macOS 和 Linux 读取 `~/.ssh/config`。再次导入时可选择要更新的主机，手工创建的同名会话会提示冲突。
+- Windows 新增「本机 WSL」会话，可选择发行版、Linux 用户和起始目录。标签和分屏可运行独立 shell，文件按钮可打开对应发行版的资源管理器窗口。
+- 改进 WSL 在后台持续刷屏时的输入响应。本地 Windows x64 与 Ubuntu 22.04 测试中，三个后台标签共输出 192 MiB，240 次前台按键的回显 P95 为 12.5 ms。
+- Linux 新增桌面启动项、随包分发的 RDP 原生库和与安装格式匹配的更新下载。在 Ubuntu 22.04、24.04 和 Rocky 10.3 的 x86_64 环境中验证了安装和 SSH 配置导入，Rocky 10.3 另验证了密钥登录和终端命令回显。
+
 ## v0.3.0 — 0.3.0（2026-11-30）
 
 Windows 提供 x64 和 ARM64 原生 EXE、MSI 安装包。macOS 提供 Apple Silicon（`aarch64`）和 Intel（`x86_64`）两个 DMG。

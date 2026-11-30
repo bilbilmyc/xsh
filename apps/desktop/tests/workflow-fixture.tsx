@@ -18,6 +18,8 @@ const scenario = new URLSearchParams(location.search).get("case") ?? "appearance
 const qa = {
   connections: 0, disconnects: 0, desktops: 0, reads: 0, largestWrite: 0, clipboardWrites: 0,
   states: [] as string[], acknowledgements: [] as Array<{ id: string; bytes: number }>,
+  writes: [] as Array<{ id: string; text: string }>,
+  exitShell: (_code: number) => {},
   drop: () => {}, output: () => {}, sendOutput: (_bytes: ArrayBuffer) => {}, finishConnect: () => {},
 };
 if (scenario.endsWith("terminal-flow")) {
@@ -40,8 +42,9 @@ const session: SavedSession = {
     viewerCommand: null, username: "fixture", credentialRef: "fixture-only", forwardProfileId: null },
 };
 api.connectTerminal = async (_sessionId, _columns, _rows, channel) => {
-  const id = `ssh-${++qa.connections}`;
+  const id = `${scenario === "wsl-terminal-flow" ? "wsl" : "ssh"}-${++qa.connections}`;
   qa.drop = () => channel.onmessage({ type: "stateChanged", payload: "disconnected" });
+  qa.exitShell = (code) => { channel.onmessage({ type: "exitStatus", payload: code }); qa.drop(); };
   qa.output = () => channel.onmessage(new ArrayBuffer(1024));
   qa.sendOutput = (bytes) => channel.onmessage(bytes);
   api.disconnectTerminal = async () => { qa.disconnects++; qa.drop(); };
@@ -49,6 +52,10 @@ api.connectTerminal = async (_sessionId, _columns, _rows, channel) => {
   setTimeout(() => channel.onmessage({ type: "stateChanged", payload: "connected" }), 0);
   return id;
 };
+if (scenario === "wsl-terminal-flow") {
+  Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
+  api.terminalWrite = async (id, text) => { qa.writes.push({ id, text }); };
+}
 api.startRemoteDesktop = async () => ({ forward: { forwardId: "forward", bindHost: "127.0.0.1", bindPort: 3389 } } as Awaited<ReturnType<typeof api.startRemoteDesktop>>);
 api.startRdpDesktop = async () => `rdp-${++qa.desktops}`;
 api.closeRdpDesktop = async () => {};
@@ -68,13 +75,16 @@ function Fixture() {
   const [settings, setSettings] = useState(true);
   const [notice, setNotice] = useState("");
   applyPreferences(preferences);
-  if (scenario === "workspace-tools") return <App />;
+  if (scenario === "workspace-tools" || scenario === "ssh-config") return <App />;
   if (scenario === "sftp-browser") return <SftpPanel session={session} expanded globalTransferConcurrency={2} onClose={() => {}} />;
   if (scenario.endsWith("terminal-flow")) return <>
     <button onClick={() => setVisible(!visible)}>切换终端可见性</button>
     <button onClick={() => setEnabled(true)}>分配连接名额</button>
     <div className="terminal-stage" style={{ height: 320 }}>
-      <TerminalPane session={{ ...session, kind: "ssh" }} visible={visible} focused={visible}
+      <TerminalPane session={scenario === "wsl-terminal-flow"
+        ? { ...session, kind: "wsl", wsl: { distribution: "Ubuntu", username: null },
+          terminal: { ...session.terminal, encoding: "gbk" }, remoteDesktop: null }
+        : { ...session, kind: "ssh" }} visible={visible} focused={visible}
         preferences={preferences} connectionEnabled={enabled} command={null}
         onStateChange={(value) => { qa.states.push(value); }} onCommandResult={() => {}} />
     </div>
@@ -116,6 +126,36 @@ if (scenario === "workspace-tools") {
   api.hostResources = async () => {
     if (++qa.reads === 1) throw new Error("模拟采样超时");
     return { load: [0.1, 0.2, 0.3], memoryTotalKib: 2097152, memoryAvailableKib: 1048576, rootDiskPercent: 42 };
+  };
+}
+if (scenario === "ssh-config") {
+  Object.assign(Reflect.get(window, "__TAURI_INTERNALS__"), { metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } } });
+  api.listGroups = async () => [];
+  const manual: SavedSession = { ...session, kind: "ssh", name: "manual", remoteDesktop: null };
+  const saved = new Map([manual, { ...session, name: "desktop", id: "rdp" }].map(item => [item.id, item]));
+  const sourcePath = "C:/Users/fixture/.ssh/config";
+  const identityFile = "C:/Users/fixture/.ssh/id_ops";
+  const state = { reads: 0, writes: [] as string[], mode: "error", hostname: "server.test" };
+  Object.assign(window, { __config: state });
+  api.listSessions = async () => [...saved.values()];
+  api.listSshConfigEntries = async () => {
+    state.reads++;
+    if (state.mode === "error") throw new Error("读取权限不足");
+    const exists = state.mode !== "missing";
+    const base = { hostname: state.hostname, port: 2202, username: "ops", identityFile: null, identityFiles: [],
+      proxyJump: null, proxyRoute: [], configuredJumpIdentityFile: null, routeError: null, sourcePath };
+    return { exists, sourcePath, warnings: [], entries: exists ? [
+      { ...base, alias: "manual" }, { ...base, alias: "desktop" },
+      { ...base, alias: "builder", identityFile, identityFiles: [identityFile], sourcePath: "C:/Users/fixture/.ssh/conf.d/build" },
+      { ...base, alias: "blocked", routeError: "不支持 ProxyCommand" },
+    ] : [] };
+  };
+  api.createSession = async draft => api.updateSession(crypto.randomUUID(), draft);
+  api.updateSession = async (id, draft) => {
+    const result: SavedSession = { ...draft, id, createdAt: "", updatedAt: new Date().toISOString() };
+    saved.set(id, result);
+    state.writes.push(draft.name);
+    return result;
   };
 }
 applyPreferences(defaultPreferences);

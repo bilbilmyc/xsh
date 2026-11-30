@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     forward_profiles_json TEXT NOT NULL DEFAULT '[]',
-    remote_desktop_json TEXT
+    remote_desktop_json TEXT,
+    wsl_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS session_tags (

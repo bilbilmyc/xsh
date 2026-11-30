@@ -59,13 +59,15 @@ import { loadCommandLibrary, saveCommandLibrary, type CommandSnippet } from "./c
 import { loadCommandHistory, recordCommandHistory, saveCommandHistory, type CommandHistoryEntry } from "./command-history";
 import { loadQuickCommandBar, saveQuickCommandBar, type QuickCommandItem } from "./quick-command-bar";
 import { applyPreferences, loadPreferences, savePreferences, toSftpTransferPolicy, type AppPreferences } from "./preferences";
-import { isMacOS } from "./platform";
+import { isMacOS, isWindows } from "./platform";
+import { sessionEndpoint } from "./session-display";
 import {
   type NamedWorkspace,
   type WorkspacePaneLayout,
   type WorkspaceSnapshot,
 } from "./workspace-state";
-import { defaultTerminalProfile, type ForwardProfile, type RemoteDesktopProfile, type SavedSession, type SessionDraft, type SessionGroup, type SessionGroupDraft, type SshConfigEntry, type SshConfigPreview, type SshDiagnosticReport } from "./types";
+import { planSshConfigImport, sshConfigDraft, type SshConfigImportRow } from "./ssh-config-import";
+import { type ForwardProfile, type RemoteDesktopProfile, type SavedSession, type SessionDraft, type SessionGroup, type SessionGroupDraft, type SshDiagnosticReport } from "./types";
 import "./App.css";
 import "./workbench.css";
 
@@ -420,18 +422,15 @@ function App() {
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [editorSession, setEditorSession] = useState<SavedSession | null | undefined>();
-  const [remoteDesktopCreateVisible, setRemoteDesktopCreateVisible] = useState(false);
+  const [createKind, setCreateKind] = useState<SavedSession["kind"]>("ssh");
   const [quickConnectAddress, setQuickConnectAddress] = useState<QuickConnectAddress | null>(null);
-  const openSshSessionEditor = () => {
+  const openNewSessionEditor = (kind: SavedSession["kind"]) => {
     setQuickConnectAddress(null);
-    setRemoteDesktopCreateVisible(false);
+    setCreateKind(kind);
     setEditorSession(null);
   };
-  const openRemoteDesktopEditor = () => {
-    setQuickConnectAddress(null);
-    setEditorSession(undefined);
-    setRemoteDesktopCreateVisible(true);
-  };
+  const openSshSessionEditor = () => openNewSessionEditor("ssh");
+  const openRemoteDesktopEditor = () => openNewSessionEditor("remoteDesktop");
   const [groupEditor, setGroupEditor] = useState<GroupEditorState | null>(null);
   const [preferences, setPreferences] = useState<AppPreferences>(() => loadPreferences());
   const effectiveTheme = useResolvedTheme(preferences.theme);
@@ -494,8 +493,6 @@ function App() {
   };
   const openGuide = (topic: BeginnerGuideTopic = "connect") => { setGuideTopic(topic); setGuideVisible(true); };
   const [sshConfigVisible, setSshConfigVisible] = useState(false);
-  const [sshConfigPreview, setSshConfigPreview] = useState<SshConfigPreview>({ entries: [], warnings: [] });
-  const [sshConfigLoading, setSshConfigLoading] = useState(false);
   const [paletteVisible, setPaletteVisible] = useState(false);
   const [commandCenterVisible, setCommandCenterVisible] = useState(false);
   const [batchCommandVisible, setBatchCommandVisible] = useState(false);
@@ -630,7 +627,7 @@ function App() {
     }
     const id = activeTab ? connectionIds[activeTab.id] : null;
     const profile = activeTab?.session.remoteDesktop;
-    if (id && activeTab?.state === "connected" && activeTab.session.kind !== "remoteDesktop" &&
+    if (id && activeTab?.state === "connected" && activeTab.session.kind === "ssh" &&
         profile?.autoStart && profile.launchViewer && !autoDesktopConnections.current.has(id)) {
       autoDesktopConnections.current.add(id);
       setRemoteDesktopVisible(true);
@@ -638,8 +635,16 @@ function App() {
   }, [activeTab, connectionIds]);
 
   useEffect(() => {
-    if ((sideTool === "files" || sideTool === "resources") && (!activeTab || activeTab.session.kind === "remoteDesktop")) setSideTool(null);
+    if ((sideTool === "files" || sideTool === "resources") && activeTab?.session.kind !== "ssh") setSideTool(null);
   }, [activeTab?.id, activeTab?.session.kind, sideTool]);
+
+  const openSessionFiles = () => {
+    if (activeTab?.session.kind === "wsl") {
+      void api.openWslDirectory(activeTab.session.id).catch(error => setToast(`无法打开 WSL 文件：${String(error)}`));
+    } else if (activeTab?.session.kind === "ssh") {
+      setSftpVisible(current => !current);
+    }
+  };
 
   const activityBySessionId = useMemo<Record<string, SessionActivitySummary>>(() => {
     const result: Record<string, SessionActivitySummary> = {};
@@ -688,12 +693,12 @@ function App() {
     setPaneLayout(next);
     window.localStorage.setItem(PANE_LAYOUT_STORAGE_KEY, next);
   };
-  const splitCreatesConnection = tabs.length === 1 && activeTab?.session.kind === "ssh" && activeTab.state === "connected";
+  const splitCreatesConnection = tabs.length === 1 && activeTab?.state === "connected" && activeTab.session.kind !== "remoteDesktop";
   const canSplit = tabs.length >= 2 || splitCreatesConnection;
-  const splitLabel = (label: string) => splitCreatesConnection ? `${label}（新建同主机连接）` : label;
+  const splitLabel = (label: string) => splitCreatesConnection ? `${label}（${activeTab?.session.kind === "wsl" ? "新开同发行版终端" : "新建同主机连接"}）` : label;
   const updatePaneLayout = (next: PaneLayout) => {
     if (next !== "single" && !canSplit) {
-      setToast("请连接 SSH 主机，或打开两个标签后分屏。");
+      setToast("请先打开终端，或打开两个标签后分屏。");
       return;
     }
     if (next !== "single" && splitCreatesConnection && activeTab) {
@@ -821,16 +826,16 @@ function App() {
   const batchCommandTargets: BatchCommandTarget[] = tabs.filter((tab) => tab.session.kind !== "remoteDesktop").map((tab) => ({
     tabId: tab.id,
     name: getTabLabel(tab),
-    address: `${tab.session.username}@${tab.session.host}:${tab.session.port}`,
+    address: sessionEndpoint(tab.session),
     connected: tab.state === "connected",
   }));
   const canExecuteCommand = broadcastEnabled ? connectedTerminalTabs.length > 0 : activeTab?.state === "connected" && activeTab.session.kind !== "remoteDesktop";
   const commandExecutionUnavailableReason = !activeTab
-    ? "请先打开一个 SSH 会话。"
+    ? "请先打开一个终端会话。"
     : broadcastEnabled
-      ? connectedTerminalTabs.length > 0 ? "" : "没有已连接、可广播的 SSH 会话。"
+      ? connectedTerminalTabs.length > 0 ? "" : "没有已连接、可广播的终端。"
       : activeTab.session.kind === "remoteDesktop"
-        ? "请切换到 SSH 会话后发送终端命令。"
+        ? "请切换到终端会话后发送命令。"
         : activeTab.state === "connected"
         ? ""
         : `“${activeTab.session.name}”尚未连接完成。`;
@@ -928,7 +933,7 @@ function App() {
     if (!tab || tab.session.kind === "remoteDesktop") return;
     const directory = terminalDirectoriesRef.current[tabId];
     const connectionId = connectionIdsRef.current[tabId] ?? null;
-    setAiContextRequest({ id: ++aiRequestCounter.current, tabId, sessionName: tab.session.name, connectionVersion: tab.connectionVersion, connectionId, mode, text, source, host: `${tab.session.username}@${tab.session.host}:${tab.session.port}`, directory: directory?.connectionId === connectionId ? directory.path : null });
+    setAiContextRequest({ id: ++aiRequestCounter.current, tabId, sessionName: tab.session.name, connectionVersion: tab.connectionVersion, connectionId, mode, text, source, host: sessionEndpoint(tab.session), directory: directory?.connectionId === connectionId ? directory.path : null });
     setSideTool("ai");
   }, []);
 
@@ -937,11 +942,11 @@ function App() {
     const terminalData = normalizeAiTerminalCommand(command);
     const target = tabsRef.current.find((tab) => tab.id === tabId);
     const connectionId = connectionIdsRef.current[tabId];
-    if (!target || target.session.kind === "remoteDesktop" || target.state !== "connected" || !connectionId) throw new Error("生成草稿时关联的 SSH 会话已断开，请重新连接后生成草稿。");
+    if (!target || target.session.kind === "remoteDesktop" || target.state !== "connected" || !connectionId) throw new Error("生成草稿时关联的终端已断开，请重新连接后生成草稿。");
     if (target.connectionVersion !== generationVersion || connectionId !== generationConnectionId) throw new Error("生成草稿后目标已重新连接，请重新生成并确认命令。");
     const confirmed = await confirmDialog({
       title: "确认发送 AI 命令",
-      message: `本次执行目标：${target.session.name}\n${target.session.username}@${target.session.host}:${target.session.port}\n仅发送到此一个会话。\n\n${command}`,
+      message: `本次执行目标：${target.session.name}\n${sessionEndpoint(target.session)}\n仅发送到此一个会话。\n\n${command}`,
       confirmLabel: "发送到此会话",
     });
     if (!confirmed) return false;
@@ -1000,7 +1005,7 @@ function App() {
       startedAt: Date.now(),
       results: Object.fromEntries(targets.map(tab => [tab.id, {
         status: "pending" as const,
-        target: { tabId: tab.id, name: getTabLabel(tab), address: `${tab.session.host}:${tab.session.port}`, connected: true },
+        target: { tabId: tab.id, name: getTabLabel(tab), address: tab.session.kind === "wsl" ? sessionEndpoint(tab.session) : `${tab.session.host}:${tab.session.port}`, connected: true },
       }])),
     });
     const requests = targets.map((tab) => [tab.id, {
@@ -1053,6 +1058,7 @@ function App() {
   }, []);
 
   const openSession = (session: SavedSession, options?: { forceNew?: boolean }) => {
+    if (session.kind === "wsl" && !isWindows()) { setToast("本机 WSL 会话需要在 Windows 上打开。"); return; }
     const forceNew = options?.forceNew === true;
     // A double-click emits two click events before React necessarily commits the
     // first state update. Track the pending tab so both events target one tab.
@@ -1095,9 +1101,11 @@ function App() {
         }
       });
     }
-    const groupSessions = sessions.filter((session) => session.groupId && includedGroupIds.has(session.groupId));
+    const members = sessions.filter((session) => session.groupId && includedGroupIds.has(session.groupId));
+    const groupSessions = members.filter(session => session.kind !== "wsl" || isWindows());
+    const unavailable = members.length - groupSessions.length;
     if (groupSessions.length === 0) {
-      setToast(`目录“${group.name}”中没有会话。`);
+      setToast(unavailable ? "此目录中的 WSL 会话需要 Windows。" : `目录“${group.name}”中没有会话。`);
       return;
     }
 
@@ -1106,7 +1114,7 @@ function App() {
     const openLimit = 24;
     if (unopened.length > 12 && !(await confirmDialog({
       title: "批量连接确认",
-      message: `目录“${group.name}”中有 ${unopened.length} 个尚未打开的会话。批量连接会同时建立多个 SSH 连接，是否继续？${unopened.length > openLimit ? `\n\n为避免瞬时资源占用，本次最多打开前 ${openLimit} 个。` : ""}`,
+      message: `目录“${group.name}”中有 ${unopened.length} 个尚未打开的会话。是否批量打开？${unopened.length > openLimit ? `\n\n本次最多打开前 ${openLimit} 个。` : ""}`,
     }))) return;
 
     const sessionsToOpen = unopened.slice(0, openLimit);
@@ -1142,6 +1150,7 @@ function App() {
     const details = [
       additions.length > 0 ? `新建 ${additions.length} 个连接` : "没有新建连接",
       reused > 0 ? `复用 ${reused} 个已打开标签` : "",
+      unavailable > 0 ? `${unavailable} 个 WSL 会话需要 Windows` : "",
       omitted > 0 ? `另有 ${omitted} 个会话未打开` : "",
     ].filter(Boolean).join("，");
     setToast(`正在打开目录“${group.name}”：${details}。`);
@@ -1220,7 +1229,7 @@ function App() {
       ),
     );
     setActiveTabId(tabId);
-    setToast("正在重新连接 SSH 会话…");
+    setToast(tabs.find(tab => tab.id === tabId)?.session.kind === "wsl" ? "正在重新打开 WSL 终端…" : "正在重新连接会话…");
   };
 
   const reconnectDisconnectedTabs = () => {
@@ -1233,7 +1242,7 @@ function App() {
     setTabs((current) => current.map((tab) => ids.has(tab.id)
       ? { ...tab, state: "connecting", connectionVersion: tab.connectionVersion + 1 }
       : tab));
-    setToast(`正在重新连接 ${reconnectable.length} 个 SSH 标签…`);
+    setToast(`正在重新打开 ${reconnectable.length} 个标签…`);
   };
 
   const closeOtherTabs = (tabId: string) => {
@@ -1306,7 +1315,7 @@ function App() {
   const openNamedWorkspace = async (workspace: NamedWorkspace) => {
     if (tabs.length > 0 && !(await confirmDialog({
       title: "打开工作区",
-      message: `打开工作区“${workspace.name}”将关闭当前未锁定和锁定标签，并重新建立其中的 SSH 连接。是否继续？`,
+      message: `打开工作区“${workspace.name}”将关闭当前标签（包含锁定标签），并重新打开工作区中的会话。是否继续？`,
     }))) {
       return;
     }
@@ -1315,7 +1324,7 @@ function App() {
     const idMap = new Map<string, string>();
     const restoredTabs = workspace.snapshot.tabs.flatMap((tab) => {
       const session = sessionsById.get(tab.sessionId);
-      if (!session) return [];
+      if (!session || (session.kind === "wsl" && !isWindows())) return [];
       const id = crypto.randomUUID();
       idMap.set(tab.id, id);
       return [{
@@ -1338,6 +1347,10 @@ function App() {
       ? "single"
       : workspace.snapshot.paneLayout;
     const missingCount = workspace.snapshot.tabs.length - restoredTabs.length;
+    if (missingCount && !restoredTabs.length) {
+      setToast("这个工作区里的会话已删除，或在当前平台上不可用。");
+      return;
+    }
 
     setTabs(restoredTabs);
     setActiveTabId(restoredActiveId);
@@ -1350,7 +1363,7 @@ function App() {
     setPortForwardVisible(false);
     setWorkspaceManagerVisible(false);
     setToast(missingCount > 0
-      ? `已打开工作区“${workspace.name}”，${missingCount} 个已删除会话已跳过。`
+      ? `已打开工作区“${workspace.name}”，已跳过 ${missingCount} 个不可用会话。`
       : `已打开工作区：${workspace.name}`);
   };
 
@@ -1397,6 +1410,7 @@ function App() {
 
   const sessionDraft = (session: SavedSession, overrides: Partial<SessionDraft> = {}): SessionDraft => ({
     kind: session.kind ?? "ssh",
+    wsl: session.wsl ?? null,
     groupId: session.groupId,
     name: session.name,
     host: session.host,
@@ -1590,85 +1604,34 @@ function App() {
 
   const openOnboardingSessionEditor = () => {
     dismissOnboarding();
-    setEditorSession(null);
+    openSshSessionEditor();
   };
 
   const openOnboardingSshConfig = () => {
     dismissOnboarding();
     setSshConfigVisible(true);
-    void refreshSshConfig();
   };
 
-  const refreshSshConfig = async () => {
-    setSshConfigLoading(true);
-    try {
-      setSshConfigPreview(await api.listSshConfigEntries());
-    } catch (error) {
-      setSshConfigPreview({ entries: [], warnings: [] });
-      setToast(`读取 SSH 配置失败：${String(error)}`);
-    } finally {
-      setSshConfigLoading(false);
-    }
-  };
-
-  const importSshConfigEntries = async (entries: SshConfigEntry[]) => {
+  const importSshConfigEntries = async (selected: SshConfigImportRow[]) => {
+    const current = planSshConfigImport(selected.map(row => row.entry), await api.listSessions());
     let imported = 0;
-    let passwordSessions = 0;
-
-    for (const entry of entries) {
-      const existing = sessions.find((session) => session.name === entry.alias);
-      const authentication = entry.identityFile
-        ? {
-            type: "privateKey" as const,
-            privateKeyPath: entry.identityFile,
-            passphraseRef: null,
-          }
-        : {
-            type: "password" as const,
-            credentialRef: null,
-          };
-      const draft: SessionDraft = {
-        kind: existing?.kind ?? "ssh",
-        groupId: existing?.groupId ?? null,
-        name: entry.alias,
-        host: entry.hostname,
-        port: entry.port,
-        username: entry.username,
-        proxyJump: entry.proxyJump,
-        proxyJumpUsername: null,
-        proxyJumpAuthentication: entry.configuredJumpIdentityFile ? {
-          type: "privateKey", privateKeyPath: entry.configuredJumpIdentityFile, passphraseRef: null,
-        } : null,
-        authentication,
-        terminal: existing?.terminal ?? defaultTerminalProfile(),
-        initialDirectory: existing?.initialDirectory ?? null,
-        startupCommand: existing?.startupCommand ?? null,
-        keepaliveSeconds: existing?.keepaliveSeconds ?? 30,
-        autoReconnect: existing?.autoReconnect ?? true,
-        environment: existing?.environment ?? "development",
-        color: existing?.color ?? null,
-        notes: existing?.notes ?? null,
-        tags: Array.from(new Set([...(existing?.tags ?? []), "ssh-config"])),
-        remoteDesktop: existing?.remoteDesktop ?? null,
-        favorite: existing?.favorite ?? false,
-        forwardProfiles: existing?.forwardProfiles ?? [],
-      };
-
-      if (existing) {
-        await api.updateSession(existing.id, draft);
-      } else {
-        await api.createSession(draft);
+    try {
+      for (const [index, row] of current.entries()) {
+        const expected = selected[index].existing;
+        if (row.problem || row.existing?.id !== expected?.id || row.existing?.updatedAt !== expected?.updatedAt) {
+          throw new Error(`${row.entry.alias} 的会话已变化，请重新选择。`);
+        }
+        const draft = sshConfigDraft(row);
+        if (row.existing) await api.updateSession(row.existing.id, draft);
+        else await api.createSession(draft);
+        imported++;
       }
-      imported += 1;
-      if (!entry.identityFile) passwordSessions += 1;
+    } catch (error) {
+      throw new Error(`已导入 ${imported} 个主机。${String(error)}`);
+    } finally {
+      await refresh();
     }
-
-    await refresh();
-    setToast(
-      passwordSessions > 0
-        ? `已导入 ${imported} 个 SSH 配置；其中 ${passwordSessions} 个需要编辑会话填写密码。`
-        : `已导入 ${imported} 个 SSH 配置。`,
-    );
+    setToast(`已导入 ${imported} 个 SSH 主机。`);
   };
 
   const updatePreferences = (next: AppPreferences) => {
@@ -1749,7 +1712,7 @@ function App() {
       if (!IS_MACOS && preferences.terminalShortcutMode === "remote-first" && terminalHasFocus) return;
       const key = event.key.toLowerCase();
       const chromeShift = IS_MACOS ? !event.shiftKey : event.shiftKey;
-      const hasOverlay = remoteDesktopCreateVisible || isDialogOpen() || editorSession !== undefined || settingsVisible || sshConfigVisible ||
+      const hasOverlay = isDialogOpen() || editorSession !== undefined || settingsVisible || sshConfigVisible ||
         commandCenterVisible || historyVisible || diagnosticSession !== null || groupEditor !== null ||
         workspaceManagerVisible || sessionFileDialog !== null || connectionManagerVisible || batchEditorSessions.length > 0 || portForwardVisible || remoteDesktopVisible ||
         batchCommandVisible || transferManagerVisible || onboardingVisible || guideVisible || tabContextMenu !== null;
@@ -1773,7 +1736,7 @@ function App() {
       }
       if (key === "t" && chromeShift && !event.altKey) {
         event.preventDefault();
-        setEditorSession(null);
+        openSshSessionEditor();
         return;
       }
       if (key === "w" && chromeShift && !event.altKey && activeTabId) {
@@ -1835,7 +1798,7 @@ function App() {
         }
         if (key === "f" && activeTabId) {
           event.preventDefault();
-          setSftpVisible((current) => !current);
+          openSessionFiles();
           return;
         }
       }
@@ -1909,7 +1872,7 @@ function App() {
 
   const copyConnectionInfo = () => {
     if (!activeTab) return;
-    const text = `${activeTab.session.username}@${activeTab.session.host}:${activeTab.session.port}`;
+    const text = sessionEndpoint(activeTab.session);
     void writeClipboardText(text)
       .then(() => setToast(`已复制连接信息：${text}`))
       .catch(() => setToast("复制连接信息失败。"));
@@ -1943,24 +1906,21 @@ function App() {
   };
 
   // XShell-style menu bar: 文件/编辑/查看/工具/选项/窗口/帮助.
+  const terminalAvailable = Boolean(activeTab && activeTab.session.kind !== "remoteDesktop");
+  const wslFiles = activeTab?.session.kind === "wsl";
   const menuBarMenus: MenuBarMenu[] = [
     {
       id: "file",
       label: "文件(F)",
       items: [
         { label: "新建会话…", palette: "new ssh host 连接", onClick: openSshSessionEditor },
+        ...(isWindows() ? [{ label: "新建本机 WSL 会话…", palette: "wsl linux ubuntu 本机终端", onClick: () => openNewSessionEditor("wsl") }] : []),
         { label: "新建远程桌面连接…", palette: "rdp vnc remote desktop", onClick: openRemoteDesktopEditor },
         { label: "新建会话目录…", onClick: () => createGroup(null) },
         { label: "导入会话…", separatorBefore: true, onClick: importSessions },
         { label: "导出会话…", onClick: exportSessions },
-        {
-          label: "SSH 配置…", palette: "openssh config import 导入",
-          onClick: () => {
-            setSshConfigVisible(true);
-            void refreshSshConfig();
-          },
-        },
-        { label: "复制 SSH 命令行", separatorBefore: true, disabled: !activeTab, onClick: copySshCommandLine },
+        { label: "从 SSH 配置导入…", palette: "openssh ~/.ssh/config 主机 导入", onClick: () => setSshConfigVisible(true) },
+        { label: "复制 SSH 命令行", separatorBefore: true, disabled: !activeTab || activeTab.session.kind === "wsl", onClick: copySshCommandLine },
         { label: "退出", separatorBefore: true, onClick: closeAppWindow },
       ],
     },
@@ -1983,12 +1943,12 @@ function App() {
       label: "查看(V)",
       items: [
         { label: "会话管理器", palette: "sidebar 主机", shortcut: "Ctrl+Shift+B", checked: sidebarVisible, onClick: toggleSidebar },
-        { label: "SFTP 文件面板", palette: "sftp files 传输", checked: sftpVisible, disabled: !activeTab || activeTab.session.kind === "remoteDesktop", onClick: () => setSftpVisible((value) => !value) },
-        { label: "Linux 主机资源", palette: "linux monitor load memory disk 监控 内存 磁盘 负载", checked: sideTool === "resources", disabled: !activeTab || activeTab.session.kind === "remoteDesktop", onClick: () => setSideTool(current => current === "resources" ? null : "resources") },
+        { label: wslFiles ? "在资源管理器中打开 WSL" : "SFTP 文件面板", palette: "sftp files 传输", checked: sftpVisible, disabled: !terminalAvailable, onClick: openSessionFiles },
+        { label: "Linux 主机资源", palette: "linux monitor load memory disk 监控 内存 磁盘 负载", checked: sideTool === "resources", disabled: activeTab?.session.kind !== "ssh", onClick: () => setSideTool(current => current === "resources" ? null : "resources") },
         { label: "AI 助手", palette: "assistant 聊天", checked: aiVisible, onClick: () => setSideTool((current) => current === "ai" ? null : "ai") },
         { label: "终端内命令建议", shortcut: IS_MACOS ? "⌘⇧Space" : "Ctrl+Shift+Space", disabled: !activeTab || activeTab.session.kind === "remoteDesktop", onClick: () => runTerminalAction("aiComplete") },
-        { label: "端口转发", palette: "port forward tunnel 隧道", checked: portForwardVisible, disabled: !activeTabConnected || activeTabConnected.session.kind === "remoteDesktop", onClick: () => setPortForwardVisible((value) => !value) },
-        { label: "远程桌面面板", checked: remoteDesktopVisible, disabled: !activeTabConnected, onClick: () => setRemoteDesktopVisible((value) => !value) },
+        { label: "端口转发", palette: "port forward tunnel 隧道", checked: portForwardVisible, disabled: activeTabConnected?.session.kind !== "ssh", onClick: () => setPortForwardVisible((value) => !value) },
+        { label: "远程桌面面板", checked: remoteDesktopVisible, disabled: !activeTabConnected || activeTabConnected.session.kind === "wsl", onClick: () => setRemoteDesktopVisible((value) => !value) },
         { label: "单终端", palette: "single pane", separatorBefore: true, checked: paneLayout === "single", onClick: () => updatePaneLayout("single") },
         { label: splitLabel("左右分屏"), palette: "split vertical", disabled: !canSplit, checked: paneLayout === "vertical", onClick: () => updatePaneLayout("vertical") },
         { label: splitLabel("上下分屏"), palette: "split horizontal", disabled: !canSplit, checked: paneLayout === "horizontal", onClick: () => updatePaneLayout("horizontal") },
@@ -2001,7 +1961,7 @@ function App() {
       label: "工具(T)",
       items: [
         { label: "工作区操作面板…", shortcut: IS_MACOS ? "⌘⇧K" : "Ctrl+Shift+K", onClick: () => setPaletteVisible(true) },
-        { label: "保存终端日志…", palette: "log export", disabled: !activeTab || activeTab.session.kind !== "ssh", onClick: () => runTerminalAction("saveLog") },
+        { label: "保存终端日志…", palette: "log export", disabled: !activeTab || activeTab.session.kind === "remoteDesktop", onClick: () => runTerminalAction("saveLog") },
         { label: "管理快捷命令…", palette: "quick commands", onClick: () => setQuickCommandsManageRequested(n => n + 1) },
         { label: "命令中心…", palette: "snippets commands 片段", shortcut: "Ctrl+Shift+P", onClick: () => setCommandCenterVisible(true) },
         { label: "批量命令…", onClick: () => setBatchCommandVisible(true) },
@@ -2009,11 +1969,11 @@ function App() {
         { label: "AI 解释选区", disabled: !activeTab || activeTab.session.kind === "remoteDesktop", onClick: () => runTerminalAction("aiExplain"), separatorBefore: true },
         { label: "AI 分析选中的报错", disabled: !activeTab || activeTab.session.kind === "remoteDesktop", onClick: () => runTerminalAction("aiDiagnose") },
         { label: "发送键盘输入到所有会话", separatorBefore: true, checked: broadcastEnabled, disabled: tabs.length === 0, onClick: () => setBroadcastEnabled((value) => !value) },
-        { label: "SFTP 文件传输", checked: sftpVisible, disabled: !activeTab || activeTab.session.kind === "remoteDesktop", onClick: () => setSftpVisible((value) => !value) },
+        { label: wslFiles ? "打开 WSL 文件目录" : "SFTP 文件传输", checked: sftpVisible, disabled: !terminalAvailable, onClick: openSessionFiles },
         { label: "会话自动化…", separatorBefore: true, disabled: !activeTab, onClick: () => activeTab && setEditorSession(activeTab.session) },
         { label: "连接管理器…", palette: "connections", onClick: () => setConnectionManagerVisible(true) },
         { label: "传输管理器…", palette: "transfer queue 上传 下载", onClick: () => openTransferManager() },
-        { label: "连接诊断…", disabled: !activeTab, onClick: () => activeTab && void runDiagnostic(activeTab.session) },
+        { label: "连接诊断…", disabled: !activeTab || wslFiles, onClick: () => activeTab && void runDiagnostic(activeTab.session) },
         { label: "工作区管理…", palette: "workspace", separatorBefore: true, onClick: () => setWorkspaceManagerVisible(true) },
       ],
     },
@@ -2034,9 +1994,9 @@ function App() {
       id: "window",
       label: "窗口(W)",
       items: [
-        { label: "新建标签…", shortcut: "Ctrl+Shift+T", onClick: () => setEditorSession(null) },
+        { label: "新建标签…", shortcut: "Ctrl+Shift+T", onClick: openSshSessionEditor },
         ...(activeTab ? [
-          { label: "重新连接", shortcut: "Ctrl+Shift+R", onClick: () => reconnectTab(activeTab.id) },
+          { label: wslFiles ? "重新打开 WSL 终端" : "重新连接", shortcut: "Ctrl+Shift+R", onClick: () => reconnectTab(activeTab.id) },
           { label: activeTab.locked ? "解锁当前标签" : "锁定当前标签", onClick: () => toggleTabLocked(activeTab.id) },
         ] : []),
         { label: "下一个标签", separatorBefore: true, shortcut: "Alt+→", disabled: tabs.length < 2, onClick: () => cycleTab(1) },
@@ -2070,11 +2030,10 @@ function App() {
     },
   ];
 
-  const terminalAvailable = Boolean(activeTab && activeTab.session.kind !== "remoteDesktop");
   const toolbarGroups: ToolbarGroup[] = [
     { label: "会话工具", actions: [
-      { label: "文件", tooltip: "SFTP 文件", icon: <FolderOpen />, disabled: !terminalAvailable, active: sftpVisible, onClick: () => setSftpVisible(v => !v) },
-      { label: "资源", tooltip: "Linux 主机资源", icon: <Activity />, disabled: !terminalAvailable, active: sideTool === "resources", onClick: () => setSideTool(v => v === "resources" ? null : "resources") },
+      { label: "文件", tooltip: wslFiles ? "在资源管理器中打开 WSL" : "SFTP 文件", icon: <FolderOpen />, disabled: !terminalAvailable, active: sftpVisible, onClick: openSessionFiles },
+      { label: "资源", tooltip: "Linux 主机资源", icon: <Activity />, disabled: activeTab?.session.kind !== "ssh", active: sideTool === "resources", onClick: () => setSideTool(v => v === "resources" ? null : "resources") },
       { label: "助手", tooltip: "AI 助手", icon: <Bot />, active: aiVisible, onClick: () => setSideTool(v => v === "ai" ? null : "ai") },
     ] },
     { label: "工作区工具", actions: [
@@ -2110,7 +2069,7 @@ function App() {
                 className={`terminal-tab ${activeTabId === tab.id ? "active" : ""} ${draggedTabId === tab.id ? "dragging" : ""} ${tab.locked ? "locked" : ""} ${tab.color ? "has-custom-color" : ""} ${tab.alert ? "triggered" : ""}`}
                 style={tab.color ? { "--tab-accent": tab.color } as CSSProperties : undefined}
                 draggable
-                title={`${getTabLabel(tab)} · ${connectionStateLabel(tab.state)}${tab.locked ? " · 已锁定" : ""}${tab.alert ? ` · 触发：${tab.alert.label}（${tab.alert.count}）` : ""}\n${tab.session.username}@${tab.session.host}:${tab.session.port}\n拖拽标签可调整顺序，双击可重命名`}
+                title={`${getTabLabel(tab)} · ${connectionStateLabel(tab.state)}${tab.locked ? " · 已锁定" : ""}${tab.alert ? ` · 触发：${tab.alert.label}（${tab.alert.count}）` : ""}\n${sessionEndpoint(tab.session)}\n拖拽标签可调整顺序，双击可重命名`}
                 onClick={() => focusTab(tab.id)}
                 onDoubleClick={(event) => {
                   event.preventDefault();
@@ -2189,6 +2148,7 @@ function App() {
           onDiagnose={(session) => void runDiagnostic(session)}
           onEdit={(session) => setEditorSession(session)}
           onCreateSession={openSshSessionEditor}
+          onImportSshConfig={() => setSshConfigVisible(true)}
           onCreateRemoteDesktop={openRemoteDesktopEditor}
           onCreateGroup={createGroup}
           onDuplicate={duplicateSession}
@@ -2307,9 +2267,9 @@ function App() {
             onCollapseFiles={() => setFileWorkspaceExpanded(false)}
             onOpenAiSettings={() => openSettings("ai")}
             onClose={() => setSideTool(null)}>
-            {sftpVisible && activeTab && activeTab.session.kind !== "remoteDesktop" && (
+            {sftpVisible && activeTab?.session.kind === "ssh" && (
               <Suspense fallback={<div className="panel-message">正在加载 SFTP…</div>}>
-                <SftpPanel key={`${activeTab.session.id}:${activeTab.session.username}@${activeTab.session.host}:${activeTab.session.port}`} session={activeTab.session}
+                <SftpPanel key={`${activeTab.session.id}:${sessionEndpoint(activeTab.session)}`} session={activeTab.session}
                   terminalConnectionId={activeTab.state === "connected" ? connectionIds[activeTab.id] : null}
                   locationRequest={remoteLocationRequest?.sessionId === activeTab.session.id ? remoteLocationRequest : null}
                   terminalDirectory={terminalDirectories[activeTab.id]?.connectionId === connectionIds[activeTab.id] ? terminalDirectories[activeTab.id]?.path : null}
@@ -2323,7 +2283,7 @@ function App() {
                   onClose={() => setSftpVisible(false)} onToast={setToast} />
               </Suspense>
             )}
-            {sideTool === "resources" && activeTab && activeTab.session.kind !== "remoteDesktop" && <Suspense fallback={<div className="panel-message">正在加载主机资源…</div>}>
+            {sideTool === "resources" && activeTab?.session.kind === "ssh" && <Suspense fallback={<div className="panel-message">正在加载主机资源…</div>}>
               <HostResourcePanel key={`${activeTab.id}:${connectionIds[activeTab.id] ?? ""}:${activeTab.state}`}
                 name={getTabLabel(activeTab)} connectionId={activeTab.state === "connected" ? connectionIds[activeTab.id] ?? null : null} />
             </Suspense>}
@@ -2331,7 +2291,7 @@ function App() {
               <Suspense fallback={<div className="panel-message">正在加载 AI 助手…</div>}>
                 <AiAssistantPanel
                   openTabIds={tabs.filter((tab) => tab.session.kind !== "remoteDesktop").map((tab) => tab.id)}
-                  target={activeTab && activeTab.session.kind !== "remoteDesktop" ? { tabId: activeTab.id, name: activeTab.session.name, connectionVersion: activeTab.connectionVersion, connectionId: connectionIds[activeTab.id] ?? null, connected: activeTab.state === "connected" && Boolean(connectionIds[activeTab.id]), host: `${activeTab.session.username}@${activeTab.session.host}:${activeTab.session.port}`, directory: terminalDirectories[activeTab.id]?.connectionId === connectionIds[activeTab.id] ? terminalDirectories[activeTab.id]?.path : null } : null}
+                  target={activeTab && activeTab.session.kind !== "remoteDesktop" ? { tabId: activeTab.id, name: activeTab.session.name, connectionVersion: activeTab.connectionVersion, connectionId: connectionIds[activeTab.id] ?? null, connected: activeTab.state === "connected" && Boolean(connectionIds[activeTab.id]), host: sessionEndpoint(activeTab.session), directory: terminalDirectories[activeTab.id]?.connectionId === connectionIds[activeTab.id] ? terminalDirectories[activeTab.id]?.path : null } : null}
                   executions={activeTab ? terminalExecutions[activeTab.id] ?? [] : []}
                   onAnalyzeExecution={(record) => { const context = executionAiContext(record); if (activeTab && record.connectionId === connectionIds[activeTab.id] && context !== null) handleAiRequest(activeTab.id, "diagnose", context, "execution"); }}
                   onSuggestNextExecution={(record) => { const context = executionAiContext(record); if (activeTab && record.connectionId === connectionIds[activeTab.id] && context !== null) window.dispatchEvent(new CustomEvent("xsh:execution-next-command", { detail: { connectionId: record.connectionId, context } })); }}
@@ -2358,7 +2318,7 @@ function App() {
             y={tabContextMenu.y}
             onClose={() => setTabContextMenu(null)}
             items={[
-              { label: "重新连接", onClick: () => reconnectTab(contextTab.id) },
+              { label: contextTab.session.kind === "wsl" ? "重新打开 WSL 终端" : "重新连接", onClick: () => reconnectTab(contextTab.id) },
               { label: "复制当前连接", onClick: () => duplicateTab(contextTab.id) },
               { label: "重命名标签", onClick: () => renameTab(contextTab) },
               { label: "设置标签颜色", onClick: () => setTabColor(contextTab) },
@@ -2405,10 +2365,10 @@ function App() {
           name: getTabLabel(activeTab),
           endpoint: activeTab.session.kind === "remoteDesktop"
             ? activeTab.session.remoteDesktop?.targetHost ?? activeTab.session.host
-            : `${activeTab.session.username}@${activeTab.session.host}:${activeTab.session.port}`,
+            : sessionEndpoint(activeTab.session),
           state: activeTab.state,
           label: connectionStateLabel(activeTab.state),
-          protocol: activeTab.session.kind === "remoteDesktop" ? (activeTab.session.remoteDesktop?.kind ?? "远程桌面").toUpperCase() : "SSH2",
+          protocol: wslFiles ? "WSL" : activeTab.session.kind === "remoteDesktop" ? (activeTab.session.remoteDesktop?.kind ?? "远程桌面").toUpperCase() : "SSH2",
         } : null}
         openCount={tabs.length}
         connectedCount={connectedTabs.length}
@@ -2440,7 +2400,7 @@ function App() {
         />
       )}
 
-      {portForwardVisible && activeTab && connectionIds[activeTab.id] && (
+      {portForwardVisible && activeTab?.session.kind === "ssh" && connectionIds[activeTab.id] && (
         <PortForwardModal
           connectionId={connectionIds[activeTab.id]!}
           session={activeTab.session}
@@ -2450,7 +2410,7 @@ function App() {
         />
       )}
 
-      {remoteDesktopVisible && activeTab && connectionIds[activeTab.id] && (
+      {remoteDesktopVisible && activeTab && activeTab.session.kind !== "wsl" && connectionIds[activeTab.id] && (
         <RemoteDesktopModal
           key={connectionIds[activeTab.id]}
           connectionId={connectionIds[activeTab.id]!}
@@ -2468,7 +2428,7 @@ function App() {
         <CommandCenterModal
           commands={commands}
           activeSessionName={activeTab?.session.name ?? null}
-          activeSessionAddress={activeTab ? `${activeTab.session.username}@${activeTab.session.host}:${activeTab.session.port}` : null}
+          activeSessionAddress={activeTab ? sessionEndpoint(activeTab.session) : null}
           broadcastEnabled={broadcastEnabled}
           broadcastTargetCount={connectedTerminalTabs.length}
           canExecute={canExecuteCommand}
@@ -2510,11 +2470,8 @@ function App() {
 
       {sshConfigVisible && (
         <SshConfigModal
-          entries={sshConfigPreview.entries}
-          warnings={sshConfigPreview.warnings}
-          loading={sshConfigLoading}
+          sessions={sessions}
           onClose={() => setSshConfigVisible(false)}
-          onRefresh={() => void refreshSshConfig()}
           onImport={importSshConfigEntries}
         />
       )}
@@ -2545,7 +2502,7 @@ function App() {
       {guideVisible && <BeginnerGuide open initialTopic={guideTopic}
         connectedSessionName={activeTab?.state === "connected" && activeTab.session.kind !== "remoteDesktop" ? activeTab.session.name : null}
         onClose={() => setGuideVisible(false)} onCreateSession={openSshSessionEditor}
-        onOpenFiles={() => setSftpVisible(true)} onOpenAi={() => setSideTool("ai")}
+        onOpenFiles={() => wslFiles ? openSessionFiles() : setSftpVisible(true)} onOpenAi={() => setSideTool("ai")}
         onOpenSettings={openSettings} onManageQuickCommands={() => setQuickCommandsManageRequested((current) => current + 1)}
         onImportSessions={() => void importSessions()} />}
 
@@ -2559,7 +2516,7 @@ function App() {
       {transferManagerVisible && (
         <TransferManagerModal initialFilter={transferManagerFilter} onClose={() => setTransferManagerVisible(false)} onToast={setToast} onLocateRemote={(transfer) => {
           const session = sessions.find((candidate) => candidate.id === transfer.sessionId && `${candidate.host.toLowerCase()}:${candidate.port}` === transfer.endpoint);
-          if (!session || session.kind === "remoteDesktop") { setToast("原会话已移除或地址已变化，请手动打开对应主机查看目录。"); return; }
+          if (!session || session.kind !== "ssh") { setToast("原会话已移除或地址已变化，请手动打开对应主机查看目录。"); return; }
           const directory = transfer.remotePath.slice(0, transfer.remotePath.lastIndexOf("/")) || "/";
           setRemoteLocationRequest({ id: crypto.randomUUID(), sessionId: session.id, path: directory });
           openSession(session); setSideTool("files"); setTransferManagerVisible(false);
@@ -2604,16 +2561,14 @@ function App() {
         />
       )}
 
-      {(editorSession !== undefined || remoteDesktopCreateVisible) && (
+      {editorSession !== undefined && (
         <SessionEditor
           groups={groups}
           sessions={sessions}
-          mode={remoteDesktopCreateVisible
-            ? "remoteDesktop"
-            : editorSession?.kind === "remoteDesktop" ? "remoteDesktop" : "ssh"}
-          session={remoteDesktopCreateVisible ? undefined : editorSession ?? undefined}
+          mode={editorSession?.kind ?? createKind}
+          session={editorSession ?? undefined}
           initialAddress={editorSession ? undefined : quickConnectAddress ?? undefined}
-          onClose={() => { setEditorSession(undefined); setRemoteDesktopCreateVisible(false); setQuickConnectAddress(null); }}
+          onClose={() => { setEditorSession(undefined); setQuickConnectAddress(null); }}
           onSaved={async (saved) => {
             // SessionEditor returns the fully persisted session, including the
             // new credentialRef. Replace the in-memory tab snapshot before
@@ -2632,13 +2587,13 @@ function App() {
               ),
             );
             setEditorSession(undefined);
-            setRemoteDesktopCreateVisible(false);
+
             await refresh();
-            setToast(`已保存会话：${saved.name}，正在使用新凭据重连。`);
+            setToast(`已保存会话：${saved.name}。`);
           }}
           onSavedAndConnect={async (saved) => {
             setEditorSession(undefined);
-            setRemoteDesktopCreateVisible(false);
+
             await refresh();
             openSession(saved);
             setToast(`已保存并连接：${saved.name}`);

@@ -134,10 +134,63 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  linux:
+    name: Build Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.10.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Build DEB and RPM on the minimum Ubuntu baseline
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake perl pkg-config libssl-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libdbus-1-dev librsvg2-dev libxdo-dev xdotool xvfb xauth dbus-x11
+          pnpm install --frozen-lockfile
+          pnpm --filter desktop exec tauri build --bundles deb,rpm
+
+      - name: Verify Ubuntu installation and desktop window
+        run: |
+          sudo apt-get install -y ./target/release/bundle/deb/*.deb
+          python3 scripts/verify-linux-install.py
+          xvfb-run -a dbus-run-session -- bash -euc '
+            /usr/bin/xsh &
+            app=$!
+            trap "kill $app 2>/dev/null || true" EXIT
+            timeout 45 xdotool search --sync --onlyvisible --all --pid "$app" --name "^XSH$"
+          '
+
+      - name: Verify Rocky Linux 10 installation and desktop window
+        run: xvfb-run -a bash scripts/verify-rocky-package.sh target/release/bundle/rpm/*.rpm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xsh-linux-${{ matrix.arch }}
+          path: |
+            target/release/bundle/deb/*.deb
+            target/release/bundle/rpm/*.rpm
+          if-no-files-found: error
+          retention-days: 14
+
   publish:
     name: Publish GitHub Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [macos, windows]
+    needs: [macos, windows, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -169,6 +222,8 @@ jobs:
             test -s "release-assets/nsis/XSH_${version}_${arch}-setup.exe"
             test -s "release-assets/msi/XSH_${version}_${arch}_en-US.msi"
           done
+          for arch in amd64 arm64; do test -s "release-assets/deb/XSH_${version}_${arch}.deb"; done
+          for arch in x86_64 aarch64; do test -s "release-assets/rpm/XSH-${version}-1.${arch}.rpm"; done
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -182,3 +237,5 @@ jobs:
             release-assets/*.dmg
             release-assets/nsis/*.exe
             release-assets/msi/*.msi
+            release-assets/deb/*.deb
+            release-assets/rpm/*.rpm

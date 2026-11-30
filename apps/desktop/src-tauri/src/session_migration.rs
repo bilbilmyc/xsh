@@ -307,12 +307,22 @@ pub(super) async fn inspect(path: PathBuf, password: String) -> CommandResult<Mi
     let (bundle, credentials, extras, digest) = read_session_pack(path, password).await?;
     let count = credentials.len();
     drop(credentials);
+    let has_wsl = bundle
+        .sessions
+        .iter()
+        .any(|s| s.kind == xsh_domain::SessionKind::Wsl);
+    let distributions = if has_wsl {
+        xsh_wsl::list_distributions().await.ok()
+    } else {
+        None
+    };
     let needs_agent = bundle.sessions.iter().any(|s| {
-        matches!(s.authentication, AuthenticationMethod::Agent { .. })
-            || matches!(
-                s.proxy_jump_authentication,
-                Some(AuthenticationMethod::Agent { .. })
-            )
+        s.kind != xsh_domain::SessionKind::Wsl
+            && (matches!(s.authentication, AuthenticationMethod::Agent { .. })
+                || matches!(
+                    s.proxy_jump_authentication,
+                    Some(AuthenticationMethod::Agent { .. })
+                ))
     });
     let keys = if needs_agent {
         agent_keys().await
@@ -322,6 +332,23 @@ pub(super) async fn inspect(path: PathBuf, password: String) -> CommandResult<Mi
     run_storage_operation(move || {
         let mut checks = Vec::new();
         for session in &bundle.sessions {
+            if session.kind == xsh_domain::SessionKind::Wsl {
+                let profile = wsl_profile(session)?;
+                let status = match &distributions {
+                    Some(names) if names.contains(&profile.distribution) => "wslInstalled",
+                    Some(_) => "wslMissing",
+                    None => "wslUnavailable",
+                };
+                checks.push(IdentityCheck {
+                    session: session.name.clone(),
+                    host: profile.distribution.clone(),
+                    jump: false,
+                    kind: "wsl",
+                    source: String::new(),
+                    status,
+                });
+                continue;
+            }
             if session.kind == xsh_domain::SessionKind::RemoteDesktop
                 && let Some(profile) = &session.remote_desktop
                 && profile.transport == xsh_domain::RemoteDesktopTransport::Direct
@@ -456,6 +483,10 @@ pub(super) async fn commit(
             return Err("所选文件无法读取，请重新选择".into());
         }
         for session in &mut bundle.sessions {
+            if session.kind == xsh_domain::SessionKind::Wsl {
+                wsl_profile(session)?;
+                continue;
+            }
             apply_mapping(&mut session.authentication, &plan);
             if let Some(auth) = &mut session.proxy_jump_authentication {
                 apply_mapping(auth, &plan);

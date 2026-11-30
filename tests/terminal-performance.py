@@ -3,13 +3,17 @@
 With no saved session selected the test creates and removes its own local SSH
 fixture. With --session-id and --host it uses that exact, already trusted SSH
 session; it never accepts a new key for a remote host.
+With --wsl it creates a temporary XSH profile for an installed distribution
+and opens real Linux PTYs there. The Linux checks require Python 3 and procps top.
 """
 import argparse
 import asyncio
 import hashlib
 import json
 import math
+import os
 import statistics
+import subprocess
 import tempfile
 import time
 import uuid
@@ -140,6 +144,8 @@ INSTALL_OBSERVER = """() => {
     });
     window.addEventListener('keydown', keydown, true);
     window.xshBenchmark = {
+        size: () => [terminal.rows, terminal.cols],
+        screen: () => Array.from({length: terminal.rows}, (_, row) => line(buffer().viewportY + row)).join('\\n'),
         contains, arm(key) {
             this.result = new Promise((resolve, reject) => {
                 const timer = setTimeout(() => reject(Error('Timed out waiting for remote key echo')), 6000);
@@ -157,10 +163,11 @@ INSTALL_OBSERVER = """() => {
 
 
 async def bench(page, session, local, samples, mib, background, background_seconds=0):
+    wsl = session.get("kind") == "wsl"
     await page.reload()
     await page.locator(".workbench-titlebar").wait_for()
     search = page.locator(".session-sidebar input").first
-    await search.fill(session["host"])
+    await search.fill(session["name"] if wsl else session["host"])
     option = page.locator(f'button[data-session-id="{session["id"]}"]').first
     await option.wait_for(timeout=6000)
     begin = time.perf_counter()
@@ -196,10 +203,12 @@ async def bench(page, session, local, samples, mib, background, background_secon
     ready = "printf '\\n%s_%s\\n' XSH_BENCH READY"
     # Request unbuffered character echo explicitly. Servers can have
     # different canonical/echo settings when an interactive shell starts.
-    await send(ready + "; cat" if local else
+    shell = (
                """sh -c 'saved=$(stty -g); trap "stty $saved" EXIT; trap "exit" INT HUP TERM; """
                """stty -echo -icanon min 1 time 0; printf "\\n%s_%s\\n" XSH_BENCH READY; cat'""")
-    await wait_marker("XSH_BENCH_READY", 12)
+    await send(ready + "; cat" if local else (" export HISTFILE=/dev/null; " if wsl else "") + shell)
+    await wait_marker("XSH_BENCH_READY", 30 if wsl else 12)
+    ready_ms = (time.perf_counter() - begin) * 1000
     if background:
         await page.evaluate("window.xshBackgroundBench = []")
         for i in range(background):
@@ -209,10 +218,31 @@ async def bench(page, session, local, samples, mib, background, background_secon
             await page.locator(".terminal-pane.focused .xterm-helper-textarea").focus()
             await page.evaluate(INSTALL_OBSERVER)
             await page.evaluate("xshBackgroundBench.push(xshBenchmark.contains)")
+        # Time all streams through the final rendered marker, even if they
+        # finish between foreground samples. The polling interval is 100 ms.
+        await page.evaluate("""() => {
+            const start = performance.now();
+            window.xshBackgroundDrainMs = null;
+            const timer = setInterval(() => {
+                if (xshBackgroundBench.every(has => has('XSH_BENCH_DONE'))) {
+                    window.xshBackgroundDrainMs = performance.now() - start;
+                    clearInterval(timer);
+                }
+            }, 100);
+        }""")
         for i in range(background):
             await page.locator(".terminal-tab").nth(i + 1).click()
             await page.locator(".terminal-pane.focused .xterm-helper-textarea").focus()
-            await send(f"flood {mib} {background_seconds}")
+            if wsl:
+                # One 32 KiB write per block, optionally paced across the test.
+                await send(" export HISTFILE=/dev/null; python3 -c 'import sys,time; start=time.monotonic(); "
+                    f"n={mib * 32}; delay={background_seconds}/n; "
+                    'block=("x"*62+"\\n")*512; '
+                    "exec(\"for i in range(n):\\n sys.stdout.write(block);sys.stdout.flush();"
+                    "time.sleep(max(0,start+(i+1)*delay-time.monotonic()))\")'; "
+                    "printf '\\n%s_%s\\n' XSH_BENCH DONE")
+            else:
+                await send(f"flood {mib} {background_seconds}")
         await page.locator(".terminal-tab").first.click()
         await page.locator(".terminal-pane.focused .xterm-helper-textarea").focus()
         await page.evaluate(INSTALL_OBSERVER)
@@ -220,6 +250,7 @@ async def bench(page, session, local, samples, mib, background, background_secon
     latency = []
     paint = []
     during_load = []
+    paint_during_load = []
     for n in range(samples):
         if n and n % 24 == 0:
             await page.keyboard.press("Enter")
@@ -232,6 +263,8 @@ async def bench(page, session, local, samples, mib, background, background_secon
             latency.append(full)
             if background and await page.evaluate("xshBackgroundBench.some(has => !has('XSH_BENCH_DONE'))"):
                 during_load.append(full)
+                if after_submit is not None:
+                    paint_during_load.append(after_submit)
             if after_submit is not None:
                 paint.append(after_submit)
         except Exception as error:
@@ -243,17 +276,19 @@ async def bench(page, session, local, samples, mib, background, background_secon
     checksum = hashlib.sha256(pasted.encode()).hexdigest()
     await send("digest " + pasted if local else f"printf %s '{pasted}' | sha256sum | cut -d' ' -f1")
     await wait_marker(checksum, 15)
-    burst = "aB0z09x7" * 64 if local else ""
+    burst = "aB0z09x7" * 64 if local or wsl else ""
     if burst:
-        await page.keyboard.insert_text("digest ")
+        await page.keyboard.insert_text("digest " if local else " printf %s '")
         await page.keyboard.type(burst, delay=0)
+        if wsl:
+            await page.keyboard.insert_text("' | sha256sum | cut -d' ' -f1")
         await page.keyboard.press("Enter")
         await wait_marker(hashlib.sha256(burst.encode()).hexdigest(), 15)
     if background:
         deadline = time.monotonic() + 120
-        while not await page.evaluate("xshBackgroundBench.every(has => has('XSH_BENCH_DONE'))"):
+        while await page.evaluate("window.xshBackgroundDrainMs === null"):
             if time.monotonic() >= deadline:
-                raise TimeoutError("Background terminals did not drain their SSH output")
+                raise TimeoutError("Background terminals did not finish rendering their output")
             await asyncio.sleep(.05)
 
     # Real VM output stays bounded and entirely in the PTY. No disk writes.
@@ -266,16 +301,63 @@ async def bench(page, session, local, samples, mib, background, background_secon
     await wait_marker("XSH_BENCH_DONE", 120)
     elapsed = time.perf_counter() - before
     final_memory = await page.evaluate("performance.memory?.usedJSHeapSize ?? null")
-    await page.evaluate("xshBenchmark.dispose()")
-    return {"connect_ms": round(connect_ms, 1), "keydown_to_xterm_render": distribution(latency),
+    result = {"connect_ms": round(connect_ms, 1), "open_to_verified_output_ms": round(ready_ms, 1),
+            "keydown_to_xterm_render": distribution(latency),
             "xterm_write_to_render": distribution(paint) if paint else None,
             "background_tabs": background, "background_mib": background * mib,
             "keydown_while_background_running": distribution(during_load) if during_load else None,
+            "xterm_write_to_render_while_background_running": distribution(paint_during_load) if paint_during_load else None,
             "utf8_paste_verified_bytes": len(pasted.encode()),
             "rapid_typed_ascii_verified_bytes": len(burst),
             "webview_js_heap_samples_bytes": [initial_memory, final_memory],
             "stream_mib": mib, "stream_seconds": round(elapsed, 3),
             "render_mib_per_second": round(mib / elapsed, 2)}
+    if background:
+        result["background_drain_seconds"] = round(await page.evaluate("window.xshBackgroundDrainMs") / 1000, 3)
+    if wsl and not background:
+        ime = await page.context.new_cdp_session(page)
+        try:
+            await page.keyboard.insert_text(" printf %s '")
+            for composition in ("zhongwen", "中文"):
+                await ime.send("Input.imeSetComposition", {"text": composition, "selectionStart": 0,
+                                                          "selectionEnd": len(composition)})
+            await ime.send("Input.insertText", {"text": "中文"})
+            await page.wait_for_timeout(50)
+            await send("' | sha256sum | cut -d' ' -f1")
+            await wait_marker(hashlib.sha256("中文".encode()).hexdigest(), 10)
+            result["ime_composition_commit_verified"] = True
+        finally:
+            await ime.detach()
+        async def size_marker():
+            dims = await page.evaluate("xshBenchmark.size()")
+            await send(" export HISTFILE=/dev/null; printf 'SIZE_%s\\n' \"$(stty size)\"")
+            await wait_marker(f"SIZE_{dims[0]} {dims[1]}", 10)
+            return dims
+        before_split = await size_marker()
+        await page.get_by_role("button", name="左右分屏（新开同发行版终端）", exact=True).click()
+        await page.locator(".terminal-tab").nth(1).wait_for()
+        await page.locator(".terminal-tab.active .connection-dot.connected").wait_for()
+        await page.locator(".terminal-pane.focused .xterm-helper-textarea").focus()
+        await page.evaluate(INSTALL_OBSERVER)
+        await page.wait_for_function("cols => xshBenchmark.size()[1] < cols", arg=before_split[1])
+        split_size = await size_marker()
+        await send(" LC_ALL=C top")
+        # procps top hides rightmost columns, including COMMAND, in a narrow split.
+        await page.wait_for_function("() => /Tasks:/.test(xshBenchmark.screen()) && /PID/.test(xshBenchmark.screen())")
+        await page.keyboard.press("q")
+        await send(" printf '\\n%s_%s\\n' TUI RETURN")
+        await wait_marker("TUI_RETURN", 10)
+        await send(" exit 7")
+        await page.locator(".terminal-tab.active .connection-dot.disconnected").wait_for(timeout=10000)
+        await page.locator(".terminal-tab.active .tab-close").click()
+        await page.locator(".terminal-pane.focused .xterm-helper-textarea").focus()
+        await page.evaluate(INSTALL_OBSERVER)
+        await send(" printf '\\n%s_%s\\n' SURVIVOR OK")
+        await wait_marker("SURVIVOR_OK", 10)
+        result["wsl_interaction"] = {"before_split_rows_cols": before_split, "split_rows_cols": split_size,
+                                    "top_quit": True, "other_tab_survived_shell_exit": True}
+    await page.evaluate("xshBenchmark.dispose()")
+    return result
 
 
 async def run(args):
@@ -288,6 +370,26 @@ async def run(args):
         await page.bring_to_front()
         if await page.locator(".terminal-tab").count():
             raise ValueError("Use a dedicated test window without other open connections")
+        if args.wsl:
+            if args.wsl not in await invoke(page, "list_wsl_distributions"):
+                raise ValueError("The requested WSL distribution is not installed")
+            session = await invoke(page, "create_session", draft={
+                "kind": "wsl", "name": "XSH WSL bench " + uuid.uuid4().hex[:8],
+                "host": "", "port": 0, "username": "", "authentication": {"type": "agent"},
+                "wsl": {"distribution": args.wsl}})
+            try:
+                seen = subprocess.run(["wsl.exe", "--list", "--running", "--quiet"], capture_output=True,
+                                      timeout=15, check=True, env={**os.environ, "WSL_UTF8": "1"})
+                encoding = "utf-16le" if b"\x00" in seen.stdout else "utf-8-sig"
+                running = args.wsl in seen.stdout.decode(encoding).lstrip("\ufeff").splitlines()
+                result = await bench(page, session, False, args.samples, args.mib, args.background,
+                                     args.background_seconds)
+                result["distribution_running_before_open"] = running
+                return result
+            finally:
+                await close_test_tabs(page)
+                await invoke(page, "delete_session", id=session["id"])
+                await page.reload()
         if args.session_id:
             sid = str(uuid.UUID(args.session_id))
             session = await page.evaluate("""async ([id, host]) => {
@@ -390,12 +492,15 @@ if __name__ == "__main__":
     parser.add_argument("--mib", type=int, default=8)
     parser.add_argument("--session-id")
     parser.add_argument("--host")
+    parser.add_argument("--wsl", metavar="DISTRIBUTION", help="Exercise an installed WSL distribution")
     parser.add_argument("--background", type=int, choices=range(0, 4), default=0)
     parser.add_argument("--background-seconds", type=int, choices=range(0, 91), default=0,
-                        metavar="0-90", help="Spread each loopback background stream over this duration")
+                        metavar="0-90", help="Spread each WSL or loopback background stream over this duration in seconds")
     parser.add_argument("--reconnects", type=int, choices=range(0, 31), default=0, metavar="0-30",
                         help="Close and reopen the loopback session, checking fresh output each time")
     options = parser.parse_args()
+    if options.wsl and (options.session_id or options.host or options.reconnects):
+        parser.error("Select either WSL or an SSH test target")
     if options.session_id and (options.background or options.reconnects):
         parser.error("Parallel output and repeated connection loads run only on the loopback fixture")
     if bool(options.session_id) != bool(options.host) or not (1 <= options.samples <= 2000 and 1 <= options.mib <= 64):

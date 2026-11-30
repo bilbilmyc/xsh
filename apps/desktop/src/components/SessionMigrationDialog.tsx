@@ -21,6 +21,9 @@ const statusLabels: Record<MigrationCheck["status"], string> = {
   readable: "本机文件可读取", missingFile: "需重选文件", available: "代理已载入身份", missingIdentity: "代理缺少指定指纹",
   agentUnavailable: "代理不可用或没有身份，请启动、解锁或载入密钥", saved: "包内含登录凭据", interactive: "未保存登录凭据",
   routeConfig: "连接时按本机 SSH 配置和跳板默认身份解析",
+  wslInstalled: "本机已有该 WSL 发行版",
+  wslMissing: "本机缺少该发行版，可在导入后编辑会话重新选择",
+  wslUnavailable: "当前环境无法枚举 WSL，配置可保留到 Windows 上使用",
 };
 
 export function SessionMigrationDialog({ mode, path, preferences, busy, setBusy, onClose, onComplete }: Props) {
@@ -67,7 +70,7 @@ export function SessionMigrationDialog({ mode, path, preferences, busy, setBusy,
   );
   const refs = new Map<string, MigrationCheck>();
   for (const check of preview.checks) {
-    if (check.kind !== "login") refs.set(JSON.stringify([check.kind, check.source]), check);
+    if (check.kind !== "login" && check.kind !== "wsl") refs.set(JSON.stringify([check.kind, check.source]), check);
   }
   const room = 24 - loadNamedWorkspaces().length;
   const pick = (source: string) => void run(async () => {

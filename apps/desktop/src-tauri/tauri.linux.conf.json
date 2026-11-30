@@ -1,0 +1,21 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "mainBinaryName": "xsh",
+  "bundle": {
+    "targets": ["deb", "rpm"],
+    "linux": {
+      "deb": {
+        "depends": ["xdg-utils", "libssl3 | libssl3t64"],
+        "files": {
+          "/usr/lib/xsh/libxsh-rdp-native.so": "native-runtime/libxsh-rdp-native.so"
+        }
+      },
+      "rpm": {
+        "depends": ["xdg-utils", "openssl-libs"],
+        "files": {
+          "/usr/lib/xsh/libxsh-rdp-native.so": "native-runtime/libxsh-rdp-native.so"
+        }
+      }
+    }
+  }
+}

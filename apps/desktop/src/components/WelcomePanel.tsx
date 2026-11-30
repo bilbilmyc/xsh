@@ -18,6 +18,13 @@ interface WelcomePanelProps {
 const PAGE_SIZE = 40;
 
 function sessionDetails(session: SavedSession) {
+  if (session.kind === "wsl") {
+    const address = session.wsl?.distribution ?? "本机";
+    const user = session.wsl?.username ?? "";
+    const protocol = "WSL";
+    const search = [session.name, address, user, protocol, ...session.tags].join(" ").toLowerCase();
+    return { session, address, protocol, user, search };
+  }
   const desktop = session.kind === "remoteDesktop" ? session.remoteDesktop : null;
   const host = desktop?.targetHost || session.host;
   const port = desktop ? desktop.targetPort ?? (desktop.kind === "vnc" ? 5900 : 3389) : session.port;

@@ -53,6 +53,8 @@ export interface TerminalKeyMapping {
 }
 
 export interface SshConfigPreview {
+  sourcePath: string;
+  exists: boolean;
   entries: SshConfigEntry[];
   warnings: string[];
 }
@@ -117,6 +119,7 @@ export interface SavedSession {
   favorite: boolean;
   forwardProfiles: ForwardProfile[];
   remoteDesktop: RemoteDesktopProfile | null;
+  wsl?: WslProfile | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -144,6 +147,7 @@ export interface SessionDraft {
   favorite: boolean;
   forwardProfiles: ForwardProfile[];
   remoteDesktop: RemoteDesktopProfile | null;
+  wsl?: WslProfile | null;
 }
 
 export interface SessionGroupDraft {
@@ -376,7 +380,12 @@ export type RemoteDesktopTransport = "direct" | "sshTunnel";
 
 /** What a session primarily connects to; remote-desktop sessions use the SSH
  * server only as the encrypted transport for a VNC/RDP tunnel. */
-export type SessionKind = "ssh" | "remoteDesktop";
+export type SessionKind = "ssh" | "remoteDesktop" | "wsl";
+
+export interface WslProfile {
+  distribution: string;
+  username?: string | null;
+}
 
 export const remoteDesktopDefaultPort = (kind: RemoteDesktopKind): number =>
   kind === "vnc" ? 5900 : 3389;

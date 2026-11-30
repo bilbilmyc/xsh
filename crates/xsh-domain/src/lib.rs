@@ -1,3 +1,5 @@
+pub mod output_flow;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -195,6 +197,47 @@ pub enum SessionKind {
     #[default]
     Ssh,
     RemoteDesktop,
+    Wsl,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WslProfile {
+    pub distribution: String,
+    pub username: Option<String>,
+}
+
+impl WslProfile {
+    pub fn validate(&self) -> Result<(), String> {
+        let name = self.distribution.as_str();
+        if name.is_empty()
+            || name != name.trim()
+            || name.starts_with('-')
+            || name.ends_with('.')
+            || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+            || name.chars().any(char::is_control)
+        {
+            return Err("请选择有效的 WSL 发行版".into());
+        }
+        if let Some(user) = &self.username
+            && (user.is_empty()
+                || user != user.trim()
+                || user.starts_with('-')
+                || user.chars().any(char::is_control))
+        {
+            return Err("请输入有效的 Linux 用户名，或留空使用默认用户".into());
+        }
+        Ok(())
+    }
+
+    pub fn validate_directory(directory: Option<&str>) -> Result<(), String> {
+        if let Some(path) = directory
+            && ((path != "~" && !path.starts_with('/')) || path.chars().any(char::is_control))
+        {
+            return Err("WSL 起始目录须为 Linux 绝对路径或 ~".into());
+        }
+        Ok(())
+    }
 }
 
 /// Remote-desktop protocol tunneled over an SSH local forward.
@@ -347,6 +390,8 @@ pub struct SavedSession {
     /// Optional VNC/RDP remote-desktop tunnel settings for this session.
     #[serde(default)]
     pub remote_desktop: Option<RemoteDesktopProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsl: Option<WslProfile>,
     pub initial_directory: Option<String>,
     /// Optional command sent once after the interactive shell is ready.
     #[serde(default)]
@@ -390,6 +435,8 @@ pub struct SessionDraft {
     pub forward_profiles: Vec<ForwardProfile>,
     #[serde(default)]
     pub remote_desktop: Option<RemoteDesktopProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsl: Option<WslProfile>,
     pub initial_directory: Option<String>,
     /// Optional command sent once after the interactive shell is ready.
     #[serde(default)]

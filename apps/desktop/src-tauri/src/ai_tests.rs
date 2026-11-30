@@ -13,6 +13,16 @@ async fn fixture(
     chunks: Vec<(Duration, Vec<u8>)>,
     include_length: bool,
 ) -> StreamingFixture {
+    fixture_with_pause(status, content_type, chunks, include_length, None).await
+}
+
+async fn fixture_with_pause(
+    status: &str,
+    content_type: &str,
+    chunks: Vec<(Duration, Vec<u8>)>,
+    include_length: bool,
+    mut resume_after_first: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> StreamingFixture {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let status = status.to_owned();
@@ -59,6 +69,9 @@ async fn fixture(
             tokio::time::sleep(delay).await;
             if socket.write_all(&bytes).await.is_err() {
                 return;
+            }
+            if let Some(resume) = resume_after_first.take() {
+                let _ = resume.await;
             }
         }
     });
@@ -198,15 +211,17 @@ fn history_rejects_invalid_pairs_roles_and_all_byte_bounds() {
 
 #[tokio::test]
 async fn http_stream_emits_before_completion_and_sends_bounded_history() {
-    let service = fixture(
+    let (resume, pause) = tokio::sync::oneshot::channel();
+    let service = fixture_with_pause(
         "200 OK",
         "text/event-stream; charset=utf-8",
         vec![
             (Duration::ZERO, sse("先检查")),
-            (Duration::from_millis(250), sse("目录权限")),
+            (Duration::ZERO, sse("目录权限")),
             (Duration::ZERO, finish()),
         ],
         false,
+        Some(pause),
     )
     .await;
     let mut request = request();
@@ -225,13 +240,14 @@ async fn http_stream_emits_before_completion_and_sends_bounded_history() {
         },
     ));
     assert_eq!(
-        tokio::time::timeout(Duration::from_millis(200), events.recv())
+        tokio::time::timeout(Duration::from_secs(10), events.recv())
             .await
             .unwrap()
             .unwrap(),
         "先检查"
     );
     assert!(!operation.is_finished());
+    resume.send(()).unwrap();
     assert_eq!(operation.await.unwrap().unwrap(), "先检查目录权限");
     let sent = service.received.await.unwrap();
     assert!(sent.contains("\"stream\":true"));

@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use tokio::sync::Semaphore;
 
-/// Maximum terminal output that may be in transit between SSH and xterm
+/// Maximum terminal output that may be in transit between a terminal and xterm
 /// without an acknowledgement from the renderer.
 pub const TERMINAL_OUTPUT_WINDOW_BYTES: usize = 2 * 1024 * 1024;
 

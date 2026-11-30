@@ -4,6 +4,9 @@ option(XSH_RDP_TEST_PEER "Compile the loopback peer used only by native integrat
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(WITH_CLIENT_COMMON ON CACHE BOOL "" FORCE)
+# XSH's cliprdr adapter exchanges CF_UNICODETEXT. FreeRDP's FUSE mounts
+# support file-list clipboard formats that this adapter does not expose.
+set(WITH_FUSE OFF CACHE BOOL "" FORCE)
 set(WITH_CLIENT OFF CACHE BOOL "" FORCE)
 set(WITH_SERVER ${XSH_RDP_TEST_PEER} CACHE BOOL "" FORCE)
 set(WITH_SERVER_CHANNELS ${XSH_RDP_TEST_PEER} CACHE BOOL "" FORCE)
@@ -114,5 +117,9 @@ target_include_directories(xsh-rdp-native PRIVATE
 target_link_libraries(xsh-rdp-native PRIVATE freerdp-client freerdp winpr)
 if(APPLE)
   set_target_properties(xsh-rdp-native PROPERTIES INSTALL_NAME_DIR "@rpath")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # Keep the bundled static OpenSSL and FreeRDP symbols private. WebKitGTK
+  # and native-tls may load a different system OpenSSL in the same process.
+  target_link_options(xsh-rdp-native PRIVATE "LINKER:--exclude-libs,ALL")
 endif()
 install(TARGETS xsh-rdp-native RUNTIME DESTINATION bin LIBRARY DESTINATION lib ARCHIVE DESTINATION lib)

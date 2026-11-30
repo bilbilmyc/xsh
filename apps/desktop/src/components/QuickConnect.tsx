@@ -1,3 +1,4 @@
+import { sessionEndpoint } from "../session-display";
 import { useId, useRef, useState } from "react";
 import { ArrowRight, TerminalSquare } from "lucide-react";
 import type { SavedSession } from "../types";
@@ -17,7 +18,7 @@ export function QuickConnect({ sessions, onOpen, onCreate }: QuickConnectProps) 
   const listId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
   const query = value.trim().toLowerCase();
-  const matches = query ? sessions.filter((session) => `${session.name} ${session.host} ${session.username}`.toLowerCase().includes(query))
+  const matches = query ? sessions.filter((session) => `${session.name} ${session.host} ${session.username} ${sessionEndpoint(session)}`.toLowerCase().includes(query))
     .sort((first, second) => Number(second.name.toLowerCase() === query || second.host.toLowerCase() === query)
       - Number(first.name.toLowerCase() === query || first.host.toLowerCase() === query)).slice(0, 6) : [];
   const open = focused && Boolean(query);
@@ -64,7 +65,7 @@ export function QuickConnect({ sessions, onOpen, onCreate }: QuickConnectProps) 
               className={`toolbar-address-suggestion ${index === selected ? "selected" : ""}`}
               onMouseDown={(event) => event.preventDefault()} onMouseEnter={() => setSelected(index)} onClick={() => connectSaved(session)}>
               <span className="toolbar-address-name">{session.name}</span>
-              <span className="toolbar-address-host">{session.kind === "remoteDesktop" ? "远程桌面" : "SSH"} · {session.host}:{session.port}</span>
+              <span className="toolbar-address-host">{session.kind === "wsl" ? sessionEndpoint(session) : <>{session.kind === "remoteDesktop" ? "远程桌面" : "SSH"} · {session.host}:{session.port}</>}</span>
             </button>
           ))}
           <button type="button" role="option" tabIndex={-1} id={`${listId}-${matches.length}`} aria-selected={selected === matches.length}

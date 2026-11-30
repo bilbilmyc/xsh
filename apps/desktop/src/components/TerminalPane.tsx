@@ -2,6 +2,7 @@ import type { AuthChallenge } from "../types";
 import { AuthChallengeForm } from "./AuthChallengeForm";
 import { LocalCommandInput } from "./LocalCommandInput";
 import { TerminalInputWriter } from "../terminal-input-writer";
+import { sessionEndpoint } from "../session-display";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { Channel } from "@tauri-apps/api/core";
@@ -88,6 +89,9 @@ export function TerminalPane({
   onExecutionsChange,
   onDirectoryChange,
 }: TerminalPaneProps) {
+  const isWsl = session.kind === "wsl";
+  const [wslShellEnded, setWslShellEnded] = useState(false);
+  const [wslStarting, setWslStarting] = useState(false);
   const hostRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const webglTerminalRef = useRef<Terminal | null>(null);
@@ -204,8 +208,7 @@ export function TerminalPane({
     let pendingOutputBytes = 0;
     let lastOutputAt = -Infinity;
     const outputFrameBudgetBytes = 512 * 1024;
-    // xterm yields between write calls. Keep one parser turn no larger
-    // than a backend chunk even when several chunks arrive in one frame.
+    // xterm can yield only between writes. Keep each write within a backend chunk.
     const outputWriteBudgetBytes = 64 * 1024;
     const outputStatsEnabled = import.meta.env.DEV;
     let outputBytesSinceSample = 0;
@@ -219,10 +222,11 @@ export function TerminalPane({
     let pendingExecutionIds: string[] = [];
     let writer: TerminalInputWriter | null = null;
     let connectGeneration = 0;
+    let stopWslStartup: (() => void) | undefined;
     let reconnectAttempt = 0;
     let wasConnected = false;
     reconnectAllowedRef.current = true;
-    let networkOnline = navigator.onLine !== false;
+    let networkOnline = isWsl || navigator.onLine !== false;
     let connectPendingForNetwork = false;
     let currentState = "connecting";
     promptTracker.reset();
@@ -233,7 +237,7 @@ export function TerminalPane({
     sessionLog.reset([
       "XSH 会话日志 (XSH Session Log)",
       `会话 (Session): ${session.name}`,
-      `主机 (Host): ${session.username}@${session.host}:${session.port}`,
+      `${isWsl ? "发行版 (WSL)" : "主机 (Host)"}: ${sessionEndpoint(session)}`,
       `开始时间 (Started): ${new Date().toISOString()}`,
       "",
     ].join("\n"));
@@ -401,6 +405,8 @@ export function TerminalPane({
         }
         terminal.write(text, () => first.acknowledge(bytes));
         flushedBytes += bytes;
+        // Several hidden ConPTY streams share the same parser thread as the active tab.
+        if (!drainAll && isWsl && !visibleRef.current) break;
       }
       pendingOutputBytes -= flushedBytes;
 
@@ -431,9 +437,10 @@ export function TerminalPane({
       if (visibleRef.current && !document.hidden) {
         outputFlushFrame = window.requestAnimationFrame(() => flushOutput(false));
       } else {
-        // rAF may stop entirely in a background window. Keep the SSH flow
-        // window moving, batching parse work without waking up idle tabs.
-        outputFlushTimer = window.setTimeout(() => flushOutput(false), 100);
+        // rAF may stop in a background window. Hidden WSL tabs drain one
+        // write per tick, so use a shorter interval to keep their flow window moving.
+        const delay = isWsl && !visibleRef.current ? 24 : 100;
+        outputFlushTimer = window.setTimeout(() => flushOutput(false), delay);
       }
     };
     const rescheduleOutput = () => {
@@ -908,6 +915,7 @@ export function TerminalPane({
     };
 
     const scheduleReconnect = (): boolean => {
+      if (isWsl) return false;
       if (!connectionEnabledRef.current) {
         setConnectionNotice("等待连接资源…");
         reportState("queued");
@@ -946,6 +954,7 @@ export function TerminalPane({
         return;
       }
       connectPendingForNetwork = false;
+      if (isWsl) setWslShellEnded(false);
       const generation = ++connectGeneration;
       reconnectAllowedRef.current = true;
       setAuthChallenge(null);
@@ -968,7 +977,35 @@ export function TerminalPane({
       }
 
       const channel = new Channel<TerminalEvent | ArrayBuffer>();
-      const outputDecoder = createTextDecoder(session.terminal.encoding);
+      stopWslStartup?.();
+      let checkWslOutput: (() => void) | undefined;
+      if (isWsl) {
+        // Take the baseline after any queued output from the previous shell.
+        // A title change or cursor escape alone doesn't make a cold shell usable.
+        flushPendingOutput();
+        const rowText = (row: number) => terminal.buffer.active.getLine(terminal.buffer.active.baseY + row)?.translateToString(true).trim() ?? "";
+        const timer = window.setTimeout(() => {
+          if (!disposed && generation === connectGeneration) setWslStarting(true);
+        }, 650);
+        stopWslStartup = () => {
+          window.clearTimeout(timer);
+          setWslStarting(false);
+          checkWslOutput = undefined;
+          stopWslStartup = undefined;
+        };
+        terminal.write("", () => {
+          if (disposed || generation !== connectGeneration || !stopWslStartup) return;
+          const baseline = Array.from({ length: terminal.rows }, (_, row) => rowText(row));
+          checkWslOutput = () => {
+            for (let row = 0; row < terminal.rows; row++) {
+              const current = rowText(row);
+              if (current && current !== baseline[row]) { stopWslStartup?.(); break; }
+            }
+          };
+        });
+      }
+      // Windows ConPTY always emits UTF-8, including when the session was imported.
+      const outputDecoder = createTextDecoder(isWsl ? "utf-8" : session.terminal.encoding);
       const outputAcknowledger = new CumulativeTerminalOutputAcknowledger();
       let connectionEnded = false;
       const acknowledgeOutput: OutputAcknowledge = (bytes) => {
@@ -977,6 +1014,7 @@ export function TerminalPane({
           return;
         }
         outputAcknowledger.consume(bytes);
+        checkWslOutput?.();
       };
       channel.onmessage = (message) => {
         if (disposed || generation !== connectGeneration) return;
@@ -1005,6 +1043,7 @@ export function TerminalPane({
         const event = message;
         switch (event.type) {
           case "authChallenge":
+            if (isWsl) break;
             setAuthChallenge(event.payload);
             reportState("authenticating");
             break;
@@ -1016,6 +1055,7 @@ export function TerminalPane({
               connectPendingForNetwork = false;
               setConnectionNotice(null);
             } else if (state === "disconnected") {
+              stopWslStartup?.();
               setAuthChallenge(null);
               connectionEnded = true;
               outputAcknowledger.stop();
@@ -1027,12 +1067,14 @@ export function TerminalPane({
               publishPrompt();
               onConnectionChange?.(null);
               onDirectoryChangeRef.current?.(null, null);
+              if (isWsl) setWslShellEnded(true);
               if (scheduleReconnect()) break;
             }
             reportState(state);
             break;
           }
           case "hostKeyUnknown": {
+            if (isWsl) break;
             const key = event.payload;
             reconnectAllowedRef.current = false;
             void hostKeyDialog(key, "SSH").then((accepted) => {
@@ -1050,6 +1092,7 @@ export function TerminalPane({
             break;
           }
           case "hostKeyChanged":
+            if (isWsl) break;
             reconnectAllowedRef.current = false;
             setConnectionError(
               `安全警告：${event.payload.host}:${event.payload.port} 的服务器密钥已变化，连接已阻止`,
@@ -1057,10 +1100,12 @@ export function TerminalPane({
             reportState("failed");
             break;
           case "exitStatus":
+            stopWslStartup?.();
             flushPendingOutput();
-            terminal.writeln(`\r\n\x1b[90m远程进程退出：${event.payload}\x1b[0m`);
+            terminal.writeln(`\r\n\x1b[90m${isWsl ? "WSL shell 退出码" : "远程进程退出"}：${event.payload}\x1b[0m`);
             break;
           case "error":
+            stopWslStartup?.();
             setAuthChallenge(null);
             setConnectionError(event.payload);
             reportState("failed");
@@ -1103,7 +1148,8 @@ export function TerminalPane({
         setConnectionError(null);
       } catch (error) {
         if (disposed || generation !== connectGeneration) return;
-        setConnectionError(`连接失败：${String(error)}`);
+        stopWslStartup?.();
+        setConnectionError(`${isWsl ? "WSL 启动失败" : "连接失败"}：${String(error)}`);
         reportState("failed");
         scheduleReconnect();
       }
@@ -1156,6 +1202,7 @@ export function TerminalPane({
       if (document.visibilityState !== "visible") return;
       publishPrompt();
       fitTerminal();
+      if (isWsl) return;
       if (navigator.onLine === false && networkOnline) {
         handleOffline();
         return;
@@ -1166,15 +1213,17 @@ export function TerminalPane({
       }
     };
 
-    window.addEventListener("offline", handleOffline);
-    window.addEventListener("online", handleOnline);
     document.addEventListener("visibilitychange", handleVisibilityChange);
-    wakeCheckTimer = window.setInterval(() => {
-      const now = Date.now();
-      const elapsed = now - lastWakeCheckAt;
-      lastWakeCheckAt = now;
-      if (elapsed > 20_000) checkConnectionAfterWake();
-    }, 5_000);
+    if (!isWsl) {
+      window.addEventListener("offline", handleOffline);
+      window.addEventListener("online", handleOnline);
+      wakeCheckTimer = window.setInterval(() => {
+        const now = Date.now();
+        const elapsed = now - lastWakeCheckAt;
+        lastWakeCheckAt = now;
+        if (elapsed > 20_000) checkConnectionAfterWake();
+      }, 5_000);
+    }
 
     reconnectRef.current = () => {
       setConnectionError(null);
@@ -1188,6 +1237,7 @@ export function TerminalPane({
 
     return () => {
       disposed = true;
+      stopWslStartup?.();
       rescheduleOutputRef.current = null;
       connectGeneration += 1;
       if (resizeTimer) window.clearTimeout(resizeTimer);
@@ -1363,7 +1413,7 @@ export function TerminalPane({
   const requestRecentAiContext = (mode: "explain" | "diagnose" | "command") => {
     const terminal = terminalRef.current;
     const text = terminal ? readRecentTerminalOutput(terminal.buffer.active) : "";
-    if (!text) { setConnectionNotice("终端还没有可用输出。连接服务器后再附加，或在 AI 面板手动粘贴。"); return; }
+    if (!text) { setConnectionNotice("终端还没有可用输出。请在产生输出后再附加，或在 AI 面板手动粘贴。"); return; }
     onAiRequestRef.current?.(mode, text, "recent-output");
   };
 
@@ -1496,19 +1546,19 @@ export function TerminalPane({
         { label: "AI 分析选中的报错", icon: <Activity />, onClick: () => requestAiContext("diagnose") },
       ] : []),
       { label: "查找终端内容", icon: <Search />, shortcut: IS_MACOS ? "⌘F" : "Ctrl+Shift+F", separatorBefore: selected > 0, onClick: openTerminalSearch },
-      { label: "本地命令输入", icon: <Keyboard />, onClick: () => {
+      ...(!isWsl ? [{ label: "本地命令输入", icon: <Keyboard />, onClick: () => {
         const owner = connectionIdRef.current;
         if (!owner || authChallenge) { setConnectionNotice("请先连接 SSH 终端。"); return; }
         setLocalInputOwner(owner);
         hostRef.current?.parentElement?.querySelector<HTMLInputElement>(".local-command-input input")?.focus();
-      } },
+      } }] : []),
       { label: "命令建议", icon: <Sparkles />, shortcut: IS_MACOS ? "⌘⇧Space" : preferences.terminalShortcutMode !== "remote-first" ? "Ctrl+Shift+Space" : undefined, onClick: openCommandSuggestions },
       { label: "命令执行记录", icon: <History />, onClick: () => setExecutionsVisible(true) },
       { label: "放大字号", icon: <Plus />, shortcut: IS_MACOS ? "⌘+" : "Ctrl+Shift+=", separatorBefore: true, onClick: () => applyTerminalFontSize(currentFontSizeRef.current + 1) },
       { label: "缩小字号", icon: <Minus />, shortcut: `${zoomPrefix}−`, onClick: () => applyTerminalFontSize(currentFontSizeRef.current - 1) },
       { label: `还原字号（当前 ${currentFontSizeRef.current}）`, icon: <RotateCcw />, shortcut: `${zoomPrefix}0`, onClick: () => applyTerminalFontSize(baseFontSize) },
       { label: "滚动到底部", icon: <ArrowDownToLine />, separatorBefore: true, onClick: () => { terminalRef.current?.scrollToBottom(); terminalRef.current?.focus(); } },
-      { label: "重新连接", icon: <RefreshCw />, onClick: () => reconnectRef.current?.() },
+      { label: isWsl ? "重新打开 WSL" : "重新连接", icon: <RefreshCw />, onClick: () => reconnectRef.current?.() },
     ];
   };
 
@@ -1530,17 +1580,18 @@ export function TerminalPane({
             <strong title={connectionError}>{connectionError}</strong>
           </div>
           <div className="connection-error-actions">
-            <button type="button" className="connection-error-retry" onClick={() => reconnectRef.current?.()} title="重试连接"><RefreshCw size={13} />重试</button>
-            {onDiagnose && <button type="button" onClick={() => onDiagnose(session)}>打开诊断</button>}
+            <button type="button" className="connection-error-retry" onClick={() => reconnectRef.current?.()} title={isWsl ? "重试启动 WSL" : "重试连接"}><RefreshCw size={13} />重试</button>
+            {!isWsl && onDiagnose && <button type="button" onClick={() => onDiagnose(session)}>打开诊断</button>}
             {onEditSession && <button type="button" onClick={() => onEditSession(session)}>编辑会话</button>}
             <button type="button" onClick={() => setConnectionError(null)} aria-label="关闭连接错误"><X size={13} /></button>
           </div>
         </div>
       )}
-      {!connectionError && connectionNotice && (
+      {!connectionError && (connectionNotice || wslShellEnded || wslStarting) && (
         <div className="terminal-connection-notice" role="status">
           <Activity size={13} />
-          <span title={connectionNotice}>{connectionNotice}</span>
+          {wslShellEnded ? <><span>WSL shell 已退出</span><button type="button" className="wsl-reopen" onClick={() => reconnectRef.current?.()}>重新打开 WSL</button></>
+            : <span title={connectionNotice ?? undefined}>{connectionNotice || `正在启动 ${session.wsl?.distribution ?? "WSL"}，等待终端输出…`}</span>}
         </div>
       )}
       {authChallenge && (
@@ -1609,7 +1660,7 @@ export function TerminalPane({
             const confirmed = await confirmDialog({
               title: "启用 Shell 集成",
               message: <div className="shell-setup-confirm">
-                <p>将在「{session.name}」的当前连接启用命令填入、执行结果识别和目录跟随。仅本次 Shell 生效，不修改远端配置文件。</p>
+                <p>将在「{session.name}」的当前终端启用命令填入、执行结果识别和目录报告。仅本次 Shell 生效。</p>
                 <p>请确认终端正停在空白的 Bash / Zsh 提示符，当前没有程序正在运行或等待密码。</p>
                 <details><summary>查看将执行的集成命令</summary><code>{SHELL_INTEGRATION_COMMAND}</code></details>
               </div>,

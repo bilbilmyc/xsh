@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { BellRing, ChevronDown, FolderOpen, Keyboard, KeyRound, Monitor, Plus, Server, Trash2, X } from "lucide-react";
 import { api } from "../api";
+import { isWindows } from "../platform";
 import { rollbackUncommittedCredentials } from "../credential-lifecycle";
 import { confirmDialog } from "./DialogHost";
 import { TERMINAL_THEMES } from "../themes";
@@ -17,6 +18,7 @@ import {
   type SshAgentKey,
   type SshKeyDefaults,
   type SessionDraft,
+  type SessionKind,
   type SessionGroup,
   type TerminalKeyMapping,
   type TerminalTrigger,
@@ -30,7 +32,7 @@ interface SessionEditorProps {
   initialAddress?: { host: string; port: number; username: string };
   /** Editor flavor: remote-desktop sessions lead with VNC/RDP settings and
    * treat the SSH server purely as the encrypted transport. */
-  mode?: "ssh" | "remoteDesktop";
+  mode?: SessionKind;
   onClose: () => void;
   onSaved: (session: SavedSession) => void | Promise<void>;
   onSavedAndConnect?: (session: SavedSession) => void | Promise<void>;
@@ -68,7 +70,32 @@ export function SessionEditor({
   onSavedAndConnect,
   onDeleted,
 }: SessionEditorProps) {
-  const isRemoteDesktop = mode === "remoteDesktop" || session?.kind === "remoteDesktop";
+  const [kind, setKind] = useState<SessionKind>(session?.kind ?? mode);
+  const isRemoteDesktop = kind === "remoteDesktop";
+  const isWsl = kind === "wsl";
+  const [distribution, setDistribution] = useState(session?.wsl?.distribution ?? "");
+  const [linuxUser, setLinuxUser] = useState(session?.wsl?.username ?? "");
+  const [distributions, setDistributions] = useState<string[]>([]);
+  const [wslLoading, setWslLoading] = useState(false);
+  const [wslError, setWslError] = useState("");
+  const [wslRefresh, setWslRefresh] = useState(0);
+  useEffect(() => {
+    if (!isWsl || !isWindows()) return;
+    let current = true;
+    setWslLoading(true);
+    setWslError("");
+    void api.listWslDistributions().then(items => {
+      if (!current) return;
+      setDistributions(items);
+      setDistribution(selected => selected || items.find(item => !/^docker-desktop(?:-data)?$/i.test(item)) || "");
+    }).catch(caught => {
+      if (current) {
+        setDistributions([]);
+        setWslError(String(caught));
+      }
+    }).finally(() => { if (current) setWslLoading(false); });
+    return () => { current = false; };
+  }, [isWsl, wslRefresh]);
   const existingAuthType = session?.authentication.type ?? "password";
   const existingProxyAuth = session?.proxyJumpAuthentication ?? null;
   const [name, setName] = useState(session?.name ?? initialAddress?.host ?? "");
@@ -187,7 +214,7 @@ export function SessionEditor({
     session?.remoteDesktop?.launchViewer ?? false,
   );
   // Direct remote-desktop sessions carry no SSH transport at all.
-  const usesSshTransport = !isRemoteDesktop || remoteDesktopTransport === "sshTunnel";
+  const usesSshTransport = !isWsl && (!isRemoteDesktop || remoteDesktopTransport === "sshTunnel");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const passwordSaved = session?.authentication.type === "password"
@@ -200,8 +227,8 @@ export function SessionEditor({
     && isLocalCredentialRef(existingProxyAuth.passphraseRef);
 
   const title = useMemo(
-    () => (session ? `编辑 ${session.name}` : isRemoteDesktop ? "新建远程桌面" : "新建 SSH 会话"),
-    [session, isRemoteDesktop],
+    () => (session ? `编辑 ${session.name}` : isWsl ? "新建 WSL 会话" : isRemoteDesktop ? "新建远程桌面" : "新建 SSH 会话"),
+    [session, isRemoteDesktop, isWsl],
   );
 
   const refreshAgentKeys = async () => {
@@ -217,14 +244,14 @@ export function SessionEditor({
   };
 
   useEffect(() => {
-    if (authType === "agent" || proxyAuthType === "agent") {
+    if (usesSshTransport && (authType === "agent" || proxyAuthType === "agent")) {
       void refreshAgentKeys();
     }
-  }, [authType, proxyAuthType]);
+  }, [usesSshTransport, authType, proxyAuthType]);
 
   useEffect(() => {
-    void api.getSshKeyDefaults().then(setSshKeyDefaults).catch(() => undefined);
-  }, []);
+    if (usesSshTransport) void api.getSshKeyDefaults().then(setSshKeyDefaults).catch(() => undefined);
+  }, [usesSshTransport]);
 
   const choosePrivateKey = async (forProxy = false) => {
     try {
@@ -286,13 +313,21 @@ export function SessionEditor({
     let sessionPersisted = false;
     try {
       const portText = port.trim();
-      if (!/^\d+$/.test(portText)) throw new Error("请输入有效的 SSH 端口（默认 22）");
+      if (usesSshTransport && !/^\d+$/.test(portText)) throw new Error("请输入有效的 SSH 端口（默认 22）");
       const parsedPort = Number(portText);
-      if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      if (usesSshTransport && (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535)) {
         throw new Error("SSH 端口必须在 1 到 65535 之间");
       }
 
-      const normalizedName = name.trim();
+      if (isWsl) {
+        if (!distribution) throw new Error("请选择 WSL 发行版");
+        if ((connectAfterSave || distribution !== session?.wsl?.distribution) && !distributions.includes(distribution)) {
+          throw new Error("本机找不到该发行版，请刷新并重新选择");
+        }
+        const path = initialDirectory.trim();
+        if (path && path !== "~" && !path.startsWith("/")) throw new Error("WSL 起始目录须为 Linux 绝对路径或 ~");
+      }
+      const normalizedName = name.trim() || (isWsl ? distribution : "");
       const normalizedHost = host.trim();
       const normalizedUsername = username.trim();
       // Direct remote-desktop sessions have no SSH transport, so its fields
@@ -329,7 +364,9 @@ export function SessionEditor({
       }
 
       let authentication: AuthenticationMethod;
-      if (!usesSshTransport) {
+      if (isWsl) {
+        authentication = { type: "agent", identityFingerprint: null };
+      } else if (!usesSshTransport) {
         // Direct remote-desktop sessions never open an SSH connection; keep
         // whatever authentication is stored (agent needs no secrets).
         authentication = session?.authentication ?? { type: "agent", identityFingerprint: null };
@@ -367,7 +404,7 @@ export function SessionEditor({
       }
 
       let proxyJumpAuthentication: AuthenticationMethod | null = null;
-      if (proxyAuthEnabled) {
+      if (!isWsl && proxyAuthEnabled) {
         if (!proxyJump.trim()) {
           throw new Error("启用首跳独立认证前，请先填写 ProxyJump");
         }
@@ -417,7 +454,7 @@ export function SessionEditor({
       if (!/^\d+$/.test(scrollbackLines.trim()) || !Number.isInteger(parsedScrollback) || parsedScrollback < 100 || parsedScrollback > 1_000_000) {
         throw new Error("终端回滚行数必须在 100 到 1,000,000 之间");
       }
-      if (tmuxSession.trim() && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(tmuxSession.trim())) {
+      if (!isWsl && tmuxSession.trim() && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(tmuxSession.trim())) {
         throw new Error("tmux 会话名须以英文字母或数字开头，最多 64 个字符，可包含短横线和下划线");
       }
       const parsedTerminalFontSize = Number(terminalFontSize.trim());
@@ -456,7 +493,7 @@ export function SessionEditor({
       }
 
       let remoteDesktop: RemoteDesktopProfile | null = null;
-      if (remoteDesktopEnabled || isRemoteDesktop) {
+      if (!isWsl && (remoteDesktopEnabled || isRemoteDesktop)) {
         const normalizedRdHost = remoteDesktopTargetHost.trim();
         if (!normalizedRdHost) throw new Error("远程桌面目标主机不能为空。");
         const trimmedRdPort = remoteDesktopTargetPort.trim();
@@ -496,20 +533,21 @@ export function SessionEditor({
       }
 
       const draft: SessionDraft = {
-        kind: isRemoteDesktop ? "remoteDesktop" : "ssh",
+        kind,
+        wsl: isWsl ? { distribution, username: linuxUser.trim() || null } : null,
         groupId: groupId || null,
         name: normalizedName,
-        host: normalizedHost,
-        port: parsedPort,
-        username: normalizedUsername,
-        proxyJump: proxyJump.trim() || null,
-        proxyJumpUsername: proxyJumpUsername.trim() || null,
+        host: isWsl ? "" : normalizedHost,
+        port: isWsl ? 0 : parsedPort,
+        username: isWsl ? "" : normalizedUsername,
+        proxyJump: isWsl ? null : proxyJump.trim() || null,
+        proxyJumpUsername: isWsl ? null : proxyJumpUsername.trim() || null,
         proxyJumpAuthentication,
         authentication,
         terminal: {
-          tmuxSession: tmuxSession.trim() || null,
+          tmuxSession: isWsl ? null : tmuxSession.trim() || null,
           terminalType: terminalType.trim() || defaultTerminalProfile().terminalType,
-          encoding: encoding.trim() || defaultTerminalProfile().encoding,
+          encoding: isWsl ? "utf-8" : encoding.trim() || defaultTerminalProfile().encoding,
           scrollbackLines: parsedScrollback,
           fontFamily: terminalFontFamily.trim() || null,
           fontSize: parsedTerminalFontSize,
@@ -518,9 +556,9 @@ export function SessionEditor({
           keyMappings: normalizedKeyMappings,
         },
         initialDirectory: initialDirectory.trim() || null,
-        startupCommand: startupCommand.trim() || null,
-        keepaliveSeconds: session?.keepaliveSeconds ?? 30,
-        autoReconnect,
+        startupCommand: isWsl ? null : startupCommand.trim() || null,
+        keepaliveSeconds: isWsl ? 0 : session?.keepaliveSeconds ?? 30,
+        autoReconnect: !isWsl && autoReconnect,
         environment: environment || null,
         color: session?.color ?? null,
         notes: session?.notes ?? null,
@@ -529,7 +567,7 @@ export function SessionEditor({
           .map((tag) => tag.trim())
           .filter(Boolean),
         favorite,
-        forwardProfiles: session?.forwardProfiles ?? [],
+        forwardProfiles: isWsl ? [] : session?.forwardProfiles ?? [],
         remoteDesktop,
       };
       const saved = session
@@ -591,6 +629,7 @@ export function SessionEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dirty, saving]);
   const onEditorKeyDown = (event: React.KeyboardEvent) => {
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
     if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
     const target = event.target as HTMLElement;
     if (target.tagName !== "INPUT") return;
@@ -685,9 +724,9 @@ export function SessionEditor({
             <span className="modal-icon"><Server size={18} /></span>
             <div>
               <h2>{title}</h2>
-              <p>{isRemoteDesktop
+              {!isWsl && <p>{isRemoteDesktop
                 ? "通过 SSH 加密隧道连接服务器的 VNC/RDP 桌面；SSH 服务器只作为加密通道使用。"
-                : "连接信息保存在本地，密码由 XSH 本地加密数据库托管，不使用系统钥匙串。"}</p>
+                : "连接信息保存在本地，密码由 XSH 本地加密数据库托管，不使用系统钥匙串。"}</p>}
             </div>
           </div>
           <button className="icon-button" onClick={requestClose} aria-label="关闭"><X size={18} /></button>
@@ -696,13 +735,39 @@ export function SessionEditor({
         <div className="editor-body">
           <div className="form-section session-basic-section">
             <div className="section-heading"><Server size={15} />连接信息</div>
-            <p className="section-description">{isRemoteDesktop
+            <p className="section-description">{isWsl ? "选择已安装的 Linux 发行版，打开时启动。" : isRemoteDesktop
               ? "为这个远程桌面连接命名；VNC/RDP 桌面经由下方的 SSH 加密通道访问。"
               : "填写你已有服务器的地址和登录账号；这些信息由服务器管理员或云服务商提供。"}</p>
             <div className="form-grid">
-              <label className="field field-span-2"><span>会话名称</span><input value={name} onChange={(e) => setName(e.target.value)} placeholder={isRemoteDesktop ? "机房工作站桌面" : "生产环境 API"} autoFocus /></label>
+              {!session && mode !== "remoteDesktop" && isWindows() && (
+                <label className="field field-span-2"><span>会话类型</span>
+                  <select value={kind} onChange={event => { setKind(event.target.value as SessionKind); setError(null); }}>
+                    <option value="ssh">SSH</option><option value="wsl">本机 WSL</option>
+                  </select>
+                </label>
+              )}
+              <label className="field field-span-2"><span>会话名称</span><input value={name} onChange={(e) => setName(e.target.value)} placeholder={isWsl ? distribution || "发行版名称" : isRemoteDesktop ? "机房工作站桌面" : "生产环境 API"} autoFocus /></label>
               <label className="field field-span-2"><span>所属目录</span><select value={groupId} onChange={(e) => setGroupId(e.target.value)}><option value="">未分类</option>{groups.map((group) => <option value={group.id} key={group.id}>{group.name}</option>)}</select></label>
-              {!isRemoteDesktop && <>
+              {isWsl && <>
+                <div className="field field-span-2">
+                  <label className="field"><span>WSL 发行版</span>
+                    <select value={distribution} disabled={!isWindows() || wslLoading}
+                      onChange={event => setDistribution(event.target.value)}>
+                      <option value="">{wslLoading ? "正在读取…" : "选择发行版"}</option>
+                      {distribution && !distributions.includes(distribution) && <option value={distribution}>{distribution}（已保存）</option>}
+                      {distributions.map(item => <option key={item} value={item}>{item}</option>)}
+                    </select>
+                  </label>
+                  {isWindows() && <button type="button" className="link-button" disabled={wslLoading} onClick={() => setWslRefresh(value => value + 1)}>刷新发行版</button>}
+                  {!isWindows() ? <small className="field-help">此会话可在 Windows 上打开。</small>
+                    : wslError ? <small className="form-error" role="alert">{wslError}</small>
+                    : !wslLoading && !distributions.length ? <small className="field-help">本机没有可用的发行版，安装完成后请刷新。</small>
+                    : !wslLoading && distribution && !distributions.includes(distribution) && <small className="field-help">本机没有已保存的发行版，请重新选择。</small>}
+                </div>
+                <label className="field"><span>Linux 用户（可选）</span><input value={linuxUser} onChange={event => setLinuxUser(event.target.value)} placeholder="发行版默认用户" /></label>
+                <label className="field"><span>起始目录（可选）</span><input value={initialDirectory} onChange={event => setInitialDirectory(event.target.value)} placeholder="~" spellCheck={false} /></label>
+              </>}
+              {usesSshTransport && !isRemoteDesktop && <>
                 <label className="field field-span-2"><span>主机</span><input value={host} onChange={(e) => setHost(e.target.value)} placeholder="server.example.com" /></label>
                 <label className="field"><span>端口</span><input type="text" inputMode="numeric" pattern="[0-9]*" value={port} onChange={(e) => setPort(e.target.value.replace(/[^0-9]/g, ""))} placeholder="22" aria-label="SSH 端口" /></label>
                 <label className="field"><span>用户名</span><input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="deploy" /></label>
@@ -725,7 +790,7 @@ export function SessionEditor({
           )}
 
           {usesSshTransport && proxyJumpSection}
-          {!isRemoteDesktop && remoteDesktopSection}
+          {kind === "ssh" && remoteDesktopSection}
 
           {usesSshTransport && (
           <div className="form-section">
@@ -743,14 +808,14 @@ export function SessionEditor({
             <p className="section-description">连接后行为、终端外观和标签等低频设置按需配置。</p>
             <div className="form-grid">
               <label className="field"><span>环境</span><select value={environment} onChange={(e) => setEnvironment(e.target.value)}><option value="production">生产</option><option value="staging">预发布</option><option value="testing">测试</option><option value="development">开发</option></select></label>
-            <label className="field"><span>默认远程目录</span><input value={initialDirectory} onChange={(e) => setInitialDirectory(e.target.value)} placeholder="/var/www/app" /></label>
+            {!isWsl && <><label className="field"><span>默认远程目录</span><input value={initialDirectory} onChange={(e) => setInitialDirectory(e.target.value)} placeholder="/var/www/app" /></label>
             <label className="field field-span-2"><span>持久终端 · tmux 会话名（可选）</span><input value={tmuxSession} onChange={event => setTmuxSession(event.target.value)} maxLength={64} placeholder="例如 ops-maintenance" spellCheck={false} /><small className="field-help">留空使用普通 Shell。填写后，重连会接回远端同名终端。初始目录和启动命令只在创建时应用，远端需已安装 tmux。</small></label>
-            <label className="field field-span-2"><span>连接后执行命令（可选）</span><textarea className="session-startup-command" value={startupCommand} onChange={(e) => setStartupCommand(e.target.value)} placeholder="例如：clear\nuname -a" rows={3} spellCheck={false} /><small className="field-help">连接成功、进入默认目录后自动发送；支持多行。不要填写密码、Token、私钥或其他敏感信息。</small></label>
+            <label className="field field-span-2"><span>连接后执行命令（可选）</span><textarea className="session-startup-command" value={startupCommand} onChange={(e) => setStartupCommand(e.target.value)} placeholder="例如：clear\nuname -a" rows={3} spellCheck={false} /><small className="field-help">连接成功、进入默认目录后自动发送；支持多行。不要填写密码、Token、私钥或其他敏感信息。</small></label></>}
             <details className="session-terminal-options field-span-2">
               <summary><ChevronDown size={14} />终端配置</summary>
               <div className="form-grid">
-                <label className="field"><span>终端类型（TERM）</span><input value={terminalType} onChange={(e) => setTerminalType(e.target.value)} placeholder="xterm-256color" /></label>
-                <label className="field"><span>编码</span><select value={encoding} onChange={(e) => setEncoding(e.target.value)}><option value="utf-8">UTF-8</option><option value="gbk">GBK</option><option value="gb18030">GB18030</option></select></label>
+                {!isWsl && <><label className="field"><span>终端类型（TERM）</span><input value={terminalType} onChange={(e) => setTerminalType(e.target.value)} placeholder="xterm-256color" /></label>
+                <label className="field"><span>编码</span><select value={encoding} onChange={(e) => setEncoding(e.target.value)}><option value="utf-8">UTF-8</option><option value="gbk">GBK</option><option value="gb18030">GB18030</option></select></label></>}
                 <label className="field"><span>回滚行数</span><input inputMode="numeric" list="xsh-scrollback-presets" value={scrollbackLines} onChange={(e) => setScrollbackLines(e.target.value)} /><small className="field-help">支持 100 到 1,000,000 行；是否生效由全局“优先使用会话设置”控制。</small></label>
                 <label className="field"><span>终端字号</span><input inputMode="decimal" value={terminalFontSize} onChange={(e) => setTerminalFontSize(e.target.value)} /><small className="field-help">在「设置 → 终端」启用「优先使用会话中单独保存的字体和字号」后生效。</small></label>
                 <TerminalFontPicker className="field-span-2" value={terminalFontFamily} onChange={setTerminalFontFamily} allowInherit />
@@ -799,13 +864,13 @@ export function SessionEditor({
             <div className="check-row"><label><input type="checkbox" checked={autoReconnect} onChange={(e) => setAutoReconnect(e.target.checked)} />断线自动重连（重连后自动恢复隧道并重新打开查看器）</label></div>
           )}
           {!isRemoteDesktop && (
-            <div className="check-row"><label><input type="checkbox" checked={favorite} onChange={(e) => setFavorite(e.target.checked)} />加入收藏</label><label><input type="checkbox" checked={autoReconnect} onChange={(e) => setAutoReconnect(e.target.checked)} />断线自动重连</label></div>
+            <div className="check-row"><label><input type="checkbox" checked={favorite} onChange={(e) => setFavorite(e.target.checked)} />加入收藏</label>{!isWsl && <label><input type="checkbox" checked={autoReconnect} onChange={(e) => setAutoReconnect(e.target.checked)} />断线自动重连</label>}</div>
           )}
-          {!session && !isRemoteDesktop && <p className="session-first-connection-note">首次连接会请你核对服务器指纹。请向管理员确认后再信任；「保存会话」仅保存，「保存并连接」才会开始登录。</p>}
+          {!session && kind === "ssh" && <p className="session-first-connection-note">首次连接会请你核对服务器指纹。请向管理员确认后再信任；「保存会话」仅保存，「保存并连接」才会开始登录。</p>}
           {error && <div className="form-error">{error}</div>}
         </div>
 
-        <footer className="modal-footer">{session && <button className="danger-button" disabled={saving} onClick={remove}><Trash2 size={14} />删除会话</button>}<button className="secondary-button" onClick={requestClose}>取消</button>{!session && onSavedAndConnect && <button className="primary-button" disabled={saving} onClick={() => void save(true)}>{saving ? "保存中…" : "保存并连接"}</button>}<button className={session ? "primary-button" : "secondary-button"} disabled={saving} onClick={() => void save()}>{saving ? "保存中…" : "保存会话"}</button></footer>
+        <footer className="modal-footer">{session && <button className="danger-button" disabled={saving} onClick={remove}><Trash2 size={14} />删除会话</button>}<button className="secondary-button" onClick={requestClose}>取消</button>{!session && onSavedAndConnect && <button className="primary-button" disabled={saving || (isWsl && (wslLoading || !distributions.includes(distribution)))} onClick={() => void save(true)}>{saving ? "保存中…" : "保存并连接"}</button>}<button className={session ? "primary-button" : "secondary-button"} disabled={saving} onClick={() => void save()}>{saving ? "保存中…" : "保存会话"}</button></footer>
       </section>
     </div>
   );

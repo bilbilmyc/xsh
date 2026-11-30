@@ -249,6 +249,191 @@ with sync_playwright() as playwright:
         page.wait_for_function("window.__qa.states.includes('connected')")
         assert page.evaluate("window.__qa.connections") == 1
 
+    def wsl_background(page):
+        page.wait_for_function("window.__qa.states.at(-1) === 'connected'")
+        visibility = page.get_by_role("button", name="切换终端可见性")
+        visibility.click()
+        page.clock.install(time=1000000)
+        page.clock.pause_at(2000000)
+        page.evaluate(r"""() => {
+            const data = new TextEncoder().encode('background log\r\n'.repeat(4096)).buffer;
+            for (let i = 0; i < 4; i++) window.__qa.sendOutput(data);
+            window.__qa.sendOutput(new TextEncoder().encode('WSL-final-output\r\n').buffer);
+        }""")
+        page.clock.run_for(32)
+        assert page.evaluate("window.__qa.acknowledgements.at(-1)?.bytes") == 65536
+        # EOF must also drain the remaining output while the tab is hidden.
+        page.evaluate("window.__qa.exitShell(7)")
+        page.clock.run_for(120)
+        page.clock.resume()
+        visibility.click()
+        expect(page.get_by_role("button", name="重新打开 WSL")).to_be_visible()
+        page.evaluate("window.dispatchEvent(new CustomEvent('xsh:terminal-action', {detail: {kind: 'find'}}))")
+        field = page.get_by_role("textbox", name="查找终端内容")
+        for marker in ["WSL-final-output", "WSL shell 退出码：7"]:
+            field.fill(marker)
+            expect(page.locator(".terminal-search-count")).to_have_text("1/1")
+
+    def wsl_terminal(page):
+        page.wait_for_function("window.__qa.states.at(-1) === 'connected'")
+        assert page.evaluate("navigator.onLine") is False
+        startup = page.get_by_text("正在启动 Ubuntu，等待终端输出…", exact=True)
+        expect(startup).to_be_visible()
+        page.evaluate(r"""window.__qa.sendOutput(new TextEncoder().encode('\x1b[?25h').buffer)""")
+        page.wait_for_function("window.__qa.acknowledgements.at(-1)?.bytes === 6")
+        expect(startup).to_be_visible()
+        terminal = page.locator(".xterm-helper-textarea")
+        terminal.focus()
+        page.evaluate("window.dispatchEvent(new Event('offline'))")
+        page.keyboard.press("Control+c")
+        page.wait_for_function(r"""window.__qa.writes.some(w => w.id === 'wsl-1' && w.text === '\x03')""")
+        page.evaluate(r"""() => {
+            const bytes = new TextEncoder().encode('终端就绪\r\n');
+            window.__qa.sendOutput(bytes.slice(0, 1).buffer);
+            window.__qa.sendOutput(bytes.slice(1).buffer);
+        }""")
+        page.wait_for_function("window.__qa.acknowledgements.at(-1)?.bytes === 20")
+        expect(startup).to_have_count(0)
+        page.evaluate("window.dispatchEvent(new CustomEvent('xsh:terminal-action', {detail: {kind: 'find'}}))")
+        field = page.get_by_role("textbox", name="查找终端内容")
+        field.fill("终端就绪")
+        expect(page.locator(".terminal-search-count")).to_have_text("1/1")
+        field.press("Escape")
+        page.clock.install()
+        page.evaluate("window.__staleWslOutput = window.__qa.sendOutput")
+        page.evaluate("window.__qa.exitShell(7)")
+        reopen = page.get_by_role("button", name="重新打开 WSL")
+        expect(reopen).to_be_visible()
+        page.evaluate("""() => {
+            Object.defineProperty(navigator, 'onLine', {configurable: true, value: true});
+            window.dispatchEvent(new Event('online'));
+            document.dispatchEvent(new Event('visibilitychange'));
+        }""")
+        page.clock.fast_forward(30000)
+        assert page.evaluate("window.__qa.states.at(-1)") == "disconnected"
+        assert page.evaluate("window.__qa.connections") == 1
+        assert not page.evaluate("window.__qa.states.includes('waiting-network')")
+        reopen.click()
+        page.wait_for_function("window.__qa.connections === 2 && window.__qa.states.at(-1) === 'connected'")
+        page.clock.fast_forward(1000)
+        expect(startup).to_be_visible()
+        page.evaluate("window.__staleWslOutput(new TextEncoder().encode('STALE').buffer)")
+        expect(startup).to_be_visible()
+        expect(reopen).to_have_count(0)
+        terminal.focus()
+        page.keyboard.press("x")
+        page.wait_for_function("window.__qa.writes.at(-1)?.id === 'wsl-2'")
+        page.evaluate("window.__qa.exitShell(0)")
+        expect(startup).to_have_count(0)
+
+    def ssh_config_import(page):
+        assert page.evaluate("window.__config.reads") == 0
+        open_config = page.locator(".host-library-header").get_by_role("button", name="从 SSH 配置导入")
+        open_config.click()
+        modal = page.get_by_role("dialog", name="从 SSH 配置导入")
+        reload_config = modal.get_by_role("button", name="重新读取 SSH 配置")
+        expect(modal.get_by_role("alert")).to_contain_text("读取权限不足")
+        page.evaluate("window.__config.mode = 'missing'")
+        reload_config.click()
+        expect(modal).to_contain_text("未找到配置文件")
+        expect(modal).to_contain_text("C:/Users/fixture/.ssh/config")
+        page.evaluate("window.__config.mode = 'available'")
+        reload_config.click()
+        expect(modal.get_by_role("checkbox", name="manual")).to_be_disabled()
+        expect(modal.get_by_role("checkbox", name="blocked")).to_be_disabled()
+        builder = modal.get_by_role("checkbox", name="builder")
+        expect(builder).to_be_checked()
+        expect(modal).to_contain_text("C:/Users/fixture/.ssh/conf.d/build")
+        save = modal.get_by_role("button", name="导入选中配置")
+        save.click()
+        expect(modal).to_have_count(0)
+        assert page.evaluate("window.__config.writes") == ["desktop", "builder"]
+        page.evaluate("window.__config.hostname = 'new.test'")
+        open_config.click()
+        expect(builder).not_to_be_checked()
+        expect(save).to_be_disabled()
+        builder.check()
+        save.click()
+        expect(modal).to_have_count(0)
+        persisted = page.evaluate("async () => (await import('/src/api.ts')).api.listSessions()")
+        assert len(persisted) == 4
+        desktop = [s for s in persisted if s["name"] == "desktop"]
+        assert {s["kind"] for s in desktop} == {"ssh", "remoteDesktop"}
+        assert next(s for s in desktop if s["kind"] == "ssh")["authentication"]["type"] == "agent"
+        updated = next(s for s in persisted if s["name"] == "builder")
+        assert (updated["host"], updated["port"], updated["username"]) == ("new.test", 2202, "ops")
+        assert updated["authentication"]["privateKeyPath"].endswith("/id_ops")
+
+    def session_editor_wsl(page):
+        page.evaluate("""async () => {
+            Object.defineProperty(navigator, 'platform', {configurable: true, value: 'Win32'});
+            const {api} = await import('/src/api.ts');
+            const stored = new Map(), existing = api.listSessions;
+            const trace = window.__editorTrace = {refreshes:0, opened:[], saved:[]};
+            api.listSessions = async () => [...stored.values(), ...await existing()];
+            api.listWslDistributions = async () => ++trace.refreshes === 1
+                ? ['docker-desktop','Ubuntu'] : ['Ubuntu','Debian'];
+            api.createSession = async draft => api.updateSession(crypto.randomUUID(), draft);
+            api.updateSession = async (id,draft) => {
+                const s = {...draft,id,createdAt:'',updatedAt:new Date().toISOString()};
+                stored.set(id,s); trace.saved.push(s); return s;
+            };
+            api.openWslDirectory = async id => {trace.opened.push(id);};
+        }""")
+        create = page.locator(".session-sidebar .host-create")
+        name = page.get_by_role("textbox", name="会话名称", exact=True)
+        save = page.get_by_role("button", name="保存会话", exact=True)
+        create.click()
+        expect(page.get_by_label("会话类型")).to_have_value("ssh")
+        name.fill("QA SSH")
+        page.get_by_label("主机", exact=True).fill("ssh.example.test")
+        page.get_by_label("用户名", exact=True).fill("qa")
+        page.get_by_role("button", name="交互式验证", exact=True).click()
+        save.click()
+        page.wait_for_function("window.__editorTrace.saved[0]?.kind === 'ssh'")
+        ssh = page.evaluate("window.__editorTrace.saved[0]")
+        assert (ssh["host"], ssh["port"], ssh["username"], ssh["wsl"]) == ("ssh.example.test", 22, "qa", None)
+        create.click()
+        page.get_by_label("会话类型").select_option("wsl")
+        distro = page.get_by_label("WSL 发行版")
+        expect(distro).to_have_value("Ubuntu")
+        expect(page.get_by_label("SSH 端口")).to_have_count(0)
+        page.get_by_role("button", name="刷新发行版").click()
+        expect(distro.locator('option[value="Debian"]')).to_have_count(1)
+        distro.select_option("Debian")
+        page.get_by_label("Linux 用户（可选）").fill("tester")
+        directory = page.get_by_label("起始目录（可选）")
+        directory.fill("relative")
+        save.click()
+        expect(page.get_by_text("WSL 起始目录须为 Linux 绝对路径或 ~")).to_be_visible()
+        directory.fill("/tmp")
+        save.click()
+        page.wait_for_function("window.__editorTrace.saved[1]?.kind === 'wsl'")
+        saved = page.evaluate("window.__editorTrace.saved[1]")
+        assert saved["name"] == "Debian" and saved["initialDirectory"] == "/tmp"
+        assert saved["wsl"] == {"distribution": "Debian", "username": "tester"}
+        assert (saved["host"], saved["port"], saved["username"], saved["autoReconnect"]) == ("", 0, "", False)
+        sidebar_search = page.get_by_placeholder("搜索会话…")
+        sidebar_search.fill("Debian")
+        row = page.locator(f'.session-sidebar [data-session-id="{saved["id"]}"]').first
+        row.click(button="right")
+        page.locator(".context-menu").get_by_role("menuitem", name="编辑", exact=True).click()
+        expect(distro).to_have_value("Debian")
+        expect(directory).to_have_value("/tmp")
+        expect(page.get_by_label("Linux 用户（可选）")).to_have_value("tester")
+        name.fill("WSL 工作区")
+        page.get_by_label("Linux 用户（可选）").fill("")
+        save.click()
+        page.wait_for_function("window.__editorTrace.saved.length === 3")
+        updated = page.evaluate("window.__editorTrace.saved[2]")
+        assert updated["id"] == saved["id"] and updated["wsl"]["username"] is None
+        sidebar_search.fill("WSL 工作区")
+        row.dblclick()
+        expect(page.locator(".terminal-tab .connection-dot.connected")).to_have_count(1)
+        page.get_by_title("在资源管理器中打开 WSL", exact=True).click()
+        assert page.evaluate("window.__editorTrace.opened") == [saved["id"]]
+        expect(page.locator(".sftp-panel")).to_have_count(0)
+
     def file_browser(page):
         remote = page.get_by_role("listbox", name="远程文件列表")
         local = page.get_by_role("listbox", name="本地文件列表")
@@ -671,7 +856,11 @@ with sync_playwright() as playwright:
     run("unexpected disconnect still reconnects", "network-drop", network_drop)
     run("old output credit never leaks into a reconnected transport", "stale-ack", stale_acknowledgement)
     run("background terminal keeps draining and its transcript is searchable", "terminal-flow", terminal_flow)
+    run("hidden WSL shares parser time and preserves its final output at exit", "wsl-terminal-flow", wsl_background)
     run("queued terminal connects once when admitted", "queued-terminal-flow", queued_terminal)
+    run("WSL opens offline, displays UTF-8, and reopens only on request", "wsl-terminal-flow", wsl_terminal)
+    run("SSH config reads on demand, previews include origins and imports only selected aliases", "ssh-config", ssh_config_import)
+    run("SSH and WSL session editor persists profiles, refreshes distros and opens WSL files", "workspace-tools", session_editor_wsl)
     run("cancel pending SSH discards late connection result", "cancel-connecting", cancel_connecting)
     run("failed trust-list load can retry without closing settings", "security", retry_hosts)
     run("black/white themes persist, preview and fit desktop widths", "appearance", themes)

@@ -10,11 +10,19 @@ fn main() {
     let runtime = std::path::Path::new("native-runtime");
     std::fs::create_dir_all(runtime).expect("create native runtime staging directory");
     let destination = runtime.join(library.file_name().unwrap());
-    if std::fs::read(&destination).ok() != std::fs::read(&library).ok() {
-        std::fs::copy(&library, destination).expect("stage bundled native RDP library");
+    // Another Cargo profile or feature set can replace this shared Tauri resource.
+    // Write it with a fresh timestamp so Cargo detects that change on the next build.
+    println!("cargo:rerun-if-changed={}", destination.display());
+    let contents = std::fs::read(&library).expect("read bundled native RDP library");
+    if std::fs::read(&destination).ok().as_ref() != Some(&contents) {
+        std::fs::write(&destination, contents).expect("stage bundled native RDP library");
     }
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        println!("cargo:rustc-link-arg=-Wl,-rpath,@loader_path");
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("macos") => println!("cargo:rustc-link-arg=-Wl,-rpath,@loader_path"),
+        // Cargo runs from target/<profile>; the Linux packages install xsh
+        // in /usr/bin and its private FreeRDP adapter in /usr/lib/xsh.
+        Ok("linux") => println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib/xsh:$ORIGIN"),
+        _ => {}
     }
     tauri_build::build()
 }

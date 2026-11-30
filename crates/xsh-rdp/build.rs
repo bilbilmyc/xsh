@@ -112,6 +112,8 @@ fn main() {
         // Unit tests load the copy next to their executable. The desktop also
         // adds the Frameworks rpath when constructing its application bundle.
         println!("cargo:rustc-link-arg=-Wl,-rpath,@loader_path");
+    } else if target.contains("linux") {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
     }
 
     // The library is part of XSH, including cargo test executables. Tauri also

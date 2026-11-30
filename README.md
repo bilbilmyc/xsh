@@ -8,11 +8,14 @@
 
 XSH 面向需要长期管理多台服务器的开发者和运维人员：用会话树整理连接，用多标签和分屏保持工作上下文，用内置 SFTP 和命令工具完成日常操作。
 
-当前正式版 **v0.3.0** 支持 OpenSSH 用户证书、多因素认证和多级跳板。慢线路上可在本机编辑命令后再发送，换电脑时可预检会话包并恢复工作区。SSH、SFTP、VNC 和 RDP 集成在同一个应用中，支持在应用内检查、下载和安装更新。[更新记录](CHANGELOG.md)
+当前正式版 **v0.4.0** 提供 Windows、macOS、Ubuntu 和 Rocky Linux 的 x64 与 ARM64 安装包。Windows 支持本机 WSL，所有桌面平台均可从会话侧栏导入 OpenSSH 配置。慢线路上可在本机编辑命令后再发送，换电脑时可预检会话包并恢复工作区。SSH、SFTP、VNC 和 RDP 集成在同一个应用中，支持在应用内检查、下载和安装更新。[更新记录](CHANGELOG.md)
 
 ## 特性
 
 ### 终端与工作区
+
+- Windows 可从「文件 → 新建本机 WSL 会话」选择本机已安装的发行版，使用默认 Linux 用户或指定用户，在家目录或指定的 Linux 绝对路径打开。保存后会出现在会话树中。
+- 单个 WSL 标签可直接分屏并启动第二个独立 shell。输入 `exit` 会结束当前 shell，点「重新打开 WSL」可启动新的 shell。右侧「文件」在资源管理器中打开该发行版，文件访问使用发行版默认用户的权限。
 
 - 多标签 SSH 终端：切换标签不会主动断开 SSH 或丢失远程 PTY 状态
 - 按 `Ctrl+Shift+K`（macOS 为 `⌘⇧K`）打开工作区操作面板，输入功能名、会话名、地址或标签，用方向键和回车打开。已打开的会话会切换到对应标签。
@@ -31,7 +34,8 @@ XSH 面向需要长期管理多台服务器的开发者和运维人员：用会�
 - 会话目录树、收藏、搜索、最近连接和实时连接状态
 - 会话与目录的创建、重命名、移动、批量收藏、批量删除和递归批量打开
 - 支持批量编辑环境、自动重连、标签等终端配置
-- 从 `~/.ssh/config` 导入时可预览 Include、条件 Match、身份文件和跳板，查看未采用的指令及行号。
+- 在会话侧栏或「文件 → 从 SSH 配置导入」读取当前用户的 OpenSSH 配置。Windows 默认路径是 `%USERPROFILE%\.ssh\config`，macOS 和 Linux 是 `~/.ssh/config`。可预览 Host 别名、实际地址、用户名、端口、IdentityFile、ProxyJump 和 Include 来源，再选择要保存的会话。
+- 再次打开或点击「刷新」会重新读取文件。新增主机默认勾选，更新以前导入的主机需要勾选对应行，手工创建的同名 SSH 会话会提示冲突。配置中依赖外部命令的代理会提示无法导入。
 - 换电脑时可先预检加密会话包里的私钥路径、证书和 Agent 身份，批量重选本机文件或身份，并选择是否恢复命名工作区和显示偏好。
 
 ### SSH 与网络
@@ -129,12 +133,20 @@ XSH 按“本地优先、默认不泄露”设计：
 | macOS Intel | `xsh-macos-x86_64` | `_x86_64.dmg`，ad-hoc 签名 |
 | Windows x64 | `xsh-windows-x64` | x64 NSIS `.exe` 和 MSI `.msi`，当前未签名 |
 | Windows ARM64 | `xsh-windows-arm64` | ARM64 NSIS `.exe` 和 MSI `.msi`，当前未签名 |
+| Linux x86_64 | `xsh-linux-x86_64` | Ubuntu `.deb`、Rocky Linux 10 + EPEL `.rpm` |
+| Linux ARM64 | `xsh-linux-aarch64` | Ubuntu `.deb`、Rocky Linux 10 + EPEL `.rpm` |
 
 未签名构建可能触发 macOS Gatekeeper 或 Windows SmartScreen。请确认构建来源后再允许运行。
+
+**Linux 桌面最低支持 Ubuntu 22.04 或 Rocky Linux 10。Ubuntu 20.04 及更早版本、Rocky Linux 9 及更早版本均不支持。**
+
+在 Ubuntu 上可运行 `sudo apt install ./XSH_0.4.0_amd64.deb`。Rocky Linux 10 需要 EPEL 中的 WebKitGTK 4.1，可先执行 `sudo dnf install epel-release`，再执行 `sudo dnf --enablerepo=crb install ./XSH-0.4.0-1.x86_64.rpm`。两条安装命令中的文件名可替换为对应版本及架构。安装完成后，在应用菜单选择 XSH，或运行 `xsh`。[EPEL 的 WebKitGTK 4.1 软件包](https://packages.fedoraproject.org/pkgs/webkitgtk/webkit2gtk4.1/)
 
 ### 应用内更新
 
 在「帮助 → 检查更新」、底部版本号按钮或「设置 → 应用更新」中检查正式版。发现新版本后，可以查看更新说明并下载适用于当前系统和处理器架构的安装包；关闭设置窗口后下载仍会继续。下载会核对文件大小和 GitHub Release 提供的 SHA-256 摘要，校验通过后才允许安装。
+
+Linux 会根据当前安装的 DEB 或 RPM 及处理器架构选择更新。点击「打开安装包目录」后，可用系统包管理器安装，现有连接在主动退出前可继续使用。
 
 Windows 点击「退出并安装」后，NSIS 安装包会显示进度并直接覆盖更新，无需先卸载，成功后自动重新打开 XSH；若使用备用 MSI 包，则按向导完成安装并手动重新打开。macOS 点击「退出并打开安装包」后，将 XSH 拖入「应用程序」替换旧版本。重新打开应用后会根据实际运行版本提示更新结果。安装前会提示退出并断开当前连接，请先保存远程编辑内容。更新只在主动检查时访问 GitHub。
 
@@ -169,6 +181,9 @@ pnpm run build:macos:personal
 
 # Windows（在 Windows 开发机执行）
 pnpm run build:windows
+
+# Linux（在 Ubuntu 22.04 的原生构建环境执行）
+pnpm --filter desktop exec tauri build --bundles deb,rpm
 ```
 
 macOS 个人版产物：
@@ -237,6 +252,8 @@ XSH 尽量不占用远端 Linux Shell、Vim、Emacs 和 tmux 常见的 `Ctrl` �
 
 - [产品规格](docs/product-spec.md)
 - [系统架构](docs/architecture.md)
+- [Windows 本机 WSL 接入与终端压测](docs/wsl-session-assessment-2026-11-30.md)
+- [Ubuntu 与 Rocky 桌面安装及 SSH 配置导入验收](docs/linux-desktop-validation-2026-11-30.md)
 - [V2 实现计划](docs/v2-plan.md)
 - [路线图](docs/roadmap.md)
 - [贡献指南](CONTRIBUTING.md)

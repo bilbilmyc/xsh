@@ -35,6 +35,7 @@ xsh-security = { path = "../../../crates/xsh-security" }
 xsh-sftp = { path = "../../../crates/xsh-sftp" }
 xsh-ssh = { path = "../../../crates/xsh-ssh" }
 xsh-storage = { path = "../../../crates/xsh-storage" }
+xsh-wsl = { path = "../../../crates/xsh-wsl" }
 xsh-rdp = { path = "../../../crates/xsh-rdp" }
 zeroize.workspace = true
 

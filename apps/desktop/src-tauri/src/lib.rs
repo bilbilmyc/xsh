@@ -19,7 +19,7 @@ use tauri::RunEvent;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 use xsh_domain::{
     AuthenticationMethod, ConnectionId, ConnectionState, ForwardProfile, HostKeyApproval,
@@ -41,6 +41,7 @@ use xsh_ssh::{
     validate_host_key_approval,
 };
 use xsh_storage::SessionRepository;
+use xsh_wsl::WslManager;
 
 struct AppState {
     repository: Arc<SessionRepository>,
@@ -48,6 +49,7 @@ struct AppState {
     credential_lifecycle: tokio::sync::Mutex<()>,
     sftp_auth: sftp_auth::PendingChallenges,
     ssh: SshSessionManager,
+    wsl: WslManager,
     sftp: SftpManager,
     rdp: xsh_rdp::RdpManager,
     /// Live in-app viewer bridges (noVNC): loopback WebSocket listeners that
@@ -355,6 +357,9 @@ async fn diagnose_session(
     session_id: SessionId,
 ) -> CommandResult<SshDiagnosticReport> {
     let session = require_session_async(&state, session_id).await?;
+    if session.kind == xsh_domain::SessionKind::Wsl {
+        return Err("WSL 本机终端没有 SSH 网络端点".into());
+    }
     diagnose_connection(
         session.host,
         session.port,
@@ -367,6 +372,46 @@ async fn diagnose_session(
 }
 
 #[tauri::command]
+async fn list_wsl_distributions() -> CommandResult<Vec<String>> {
+    xsh_wsl::list_distributions().await.map_err(display_error)
+}
+
+#[tauri::command]
+async fn open_wsl_directory(
+    state: State<'_, AppState>,
+    session_id: SessionId,
+) -> CommandResult<()> {
+    let session = require_session_async(&state, session_id).await?;
+    let profile = wsl_profile(&session)?;
+    let installed = list_wsl_distributions().await?;
+    let name = installed
+        .iter()
+        .find(|name| name.as_str() == profile.distribution)
+        .ok_or("本机找不到已保存的 WSL 发行版，请编辑会话重新选择")?;
+    open_local_path(PathBuf::from(format!(r"\\wsl.localhost\{name}\"))).await
+}
+
+fn wsl_profile(session: &SavedSession) -> CommandResult<&xsh_domain::WslProfile> {
+    if session.kind != xsh_domain::SessionKind::Wsl {
+        return Err("请选择本机 WSL 会话".into());
+    }
+    let profile = session.wsl.as_ref().ok_or("WSL 会话缺少发行版")?;
+    profile.validate()?;
+    Ok(profile)
+}
+
+// Raw output avoids JSON byte expansion on both SSH and ConPTY.
+fn send_terminal_event(
+    channel: &Channel<InvokeResponseBody>,
+    event: TerminalEvent,
+) -> tauri::Result<()> {
+    match event {
+        TerminalEvent::Output(bytes) => channel.send(InvokeResponseBody::Raw(bytes)),
+        event => channel.send(InvokeResponseBody::Json(serde_json::to_string(&event)?)),
+    }
+}
+
+#[tauri::command]
 async fn connect_terminal(
     state: State<'_, AppState>,
     session_id: SessionId,
@@ -376,6 +421,30 @@ async fn connect_terminal(
 ) -> CommandResult<ConnectionId> {
     validate_dimensions(columns, rows).map_err(display_error)?;
     let session = require_session_async(&state, session_id).await?;
+    if session.kind == xsh_domain::SessionKind::Wsl {
+        let profile = wsl_profile(&session)?;
+        let manager = state.wsl.clone();
+        let (id, mut events) = manager
+            .connect(
+                profile.distribution.clone(),
+                profile.username.clone(),
+                session.initial_directory,
+                columns,
+                rows,
+            )
+            .await
+            .map_err(display_error)?;
+        tauri::async_runtime::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if send_terminal_event(&on_event, event).is_err() {
+                    events.close();
+                    let _ = manager.disconnect(id).await;
+                    break;
+                }
+            }
+        });
+        return Ok(id);
+    }
     let authentication = resolve_authentication(&state, &session).await?;
     let proxy_route = resolve_session_route(&state, &session, &authentication).await?;
     let known_host = find_known_host_for(&state, &session.host, session.port).await?;
@@ -418,20 +487,7 @@ async fn connect_terminal(
                 &event,
                 TerminalEvent::StateChanged(ConnectionState::Connected)
             );
-            // Terminal output dominates the traffic; sending it as raw bytes
-            // avoids the ~4x JSON number-array expansion and the per-element
-            // decode on the webview side. Control events stay JSON.
-            let send_result = match event {
-                TerminalEvent::Output(bytes) => on_event.send(InvokeResponseBody::Raw(bytes)),
-                event => serde_json::to_string(&event).map_or_else(
-                    |error| {
-                        tracing::warn!(%error, "序列化终端事件失败");
-                        Ok(())
-                    },
-                    |json| on_event.send(InvokeResponseBody::Json(json)),
-                ),
-            };
-            if send_result.is_err() {
+            if send_terminal_event(&on_event, event).is_err() {
                 events.close();
                 let _ = ssh.disconnect(connection_id).await;
                 break;
@@ -473,11 +529,7 @@ async fn terminal_write(
     connection_id: ConnectionId,
     data: String,
 ) -> CommandResult<()> {
-    state
-        .ssh
-        .send_input(connection_id, data.into_bytes())
-        .await
-        .map_err(display_error)
+    terminal_write_binary(state, connection_id, data.into_bytes()).await
 }
 
 /// Rare path for bytes that cannot round-trip UTF-8 (xterm `onBinary`, e.g.
@@ -488,6 +540,13 @@ async fn terminal_write_binary(
     connection_id: ConnectionId,
     data: Vec<u8>,
 ) -> CommandResult<()> {
+    if state.wsl.contains(connection_id) {
+        return state
+            .wsl
+            .send_input(connection_id, data)
+            .await
+            .map_err(display_error);
+    }
     state
         .ssh
         .send_input(connection_id, data)
@@ -501,6 +560,12 @@ async fn terminal_acknowledge_output(
     connection_id: ConnectionId,
     consumed_bytes: u64,
 ) -> CommandResult<()> {
+    if state.wsl.contains(connection_id) {
+        return state
+            .wsl
+            .acknowledge_output(connection_id, consumed_bytes)
+            .map_err(display_error);
+    }
     state
         .ssh
         .acknowledge_output(connection_id, consumed_bytes)
@@ -833,6 +898,13 @@ async fn terminal_resize(
     rows: u16,
 ) -> CommandResult<()> {
     validate_dimensions(columns, rows).map_err(display_error)?;
+    if state.wsl.contains(connection_id) {
+        return state
+            .wsl
+            .resize(connection_id, columns, rows)
+            .await
+            .map_err(display_error);
+    }
     state
         .ssh
         .resize(connection_id, columns, rows)
@@ -845,6 +917,13 @@ async fn disconnect_terminal(
     state: State<'_, AppState>,
     connection_id: ConnectionId,
 ) -> CommandResult<()> {
+    if state.wsl.contains(connection_id) {
+        return state
+            .wsl
+            .disconnect(connection_id)
+            .await
+            .map_err(display_error);
+    }
     state
         .ssh
         .disconnect(connection_id)
@@ -860,6 +939,9 @@ async fn connect_sftp(
     on_auth: Channel<xsh_domain::AuthChallenge>,
 ) -> CommandResult<SftpConnectResponse> {
     let session = require_session_async(&state, session_id).await?;
+    if session.kind == xsh_domain::SessionKind::Wsl {
+        return Err("请使用 WSL 的资源管理器入口浏览文件".into());
+    }
     let known_host = find_known_host_for(&state, &session.host, session.port).await?;
     if let (Some(id), Some(key)) = (terminal_connection_id, known_host.as_ref())
         && let Some(transport) = state
@@ -2023,6 +2105,9 @@ fn authentication_pair_references_credential(
 }
 
 fn session_credential_references(session: &SavedSession) -> Vec<String> {
+    if session.kind == xsh_domain::SessionKind::Wsl {
+        return Vec::new();
+    }
     [
         credential_reference(&session.authentication),
         session
@@ -2079,6 +2164,9 @@ async fn validate_session_draft(
 ) -> CommandResult<()> {
     if draft.name.trim().is_empty() {
         return Err("session name is required".into());
+    }
+    if draft.kind == xsh_domain::SessionKind::Wsl {
+        return draft.wsl.as_ref().ok_or("请选择 WSL 发行版")?.validate();
     }
     // Direct remote-desktop sessions never touch an SSH server, so they carry
     // no SSH endpoint; everything else requires the full endpoint.
@@ -2319,7 +2407,7 @@ fn expand_user_path(path: &std::path::Path) -> PathBuf {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(updates::UpdateState::default())
@@ -2341,6 +2429,7 @@ pub fn run() {
                 credential_lifecycle: tokio::sync::Mutex::new(()),
                 sftp_auth: Default::default(),
                 ssh: SshSessionManager::new(),
+                wsl: WslManager::default(),
                 sftp: SftpManager::new(),
                 rdp: xsh_rdp::RdpManager::default(),
                 ws_bridges: tokio::sync::Mutex::new(HashMap::new()),
@@ -2372,13 +2461,16 @@ pub fn run() {
             }
             tray.build(app)?;
             Ok(())
-        })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
-            }
-        })
+        });
+    // Some Linux desktops have no tray host to reopen a hidden window.
+    #[cfg(not(target_os = "linux"))]
+    let builder = builder.on_window_event(|window, event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = window.hide();
+        }
+    });
+    builder
         .invoke_handler(tauri::generate_handler![
             updates::check_for_updates,
             updates::download_update,
@@ -2408,6 +2500,8 @@ pub fn run() {
             delete_credential,
             diagnose_session,
             connect_terminal,
+            list_wsl_distributions,
+            open_wsl_directory,
             terminal_write,
             terminal_write_binary,
             terminal_acknowledge_output,
@@ -2509,6 +2603,7 @@ mod tests {
             terminal: Default::default(),
             forward_profiles: Vec::new(),
             remote_desktop: None,
+            wsl: None,
             initial_directory: None,
             startup_command: None,
             keepalive_seconds: 30,
@@ -2672,6 +2767,7 @@ mod tests {
                 credential_lifecycle: tokio::sync::Mutex::new(()),
                 sftp_auth: Default::default(),
                 ssh: SshSessionManager::new(),
+                wsl: WslManager::default(),
                 sftp: SftpManager::new(),
                 rdp: xsh_rdp::RdpManager::default(),
                 ws_bridges: tokio::sync::Mutex::new(HashMap::new()),

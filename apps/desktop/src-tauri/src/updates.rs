@@ -94,6 +94,15 @@ fn parse_version(value: &str) -> CommandResult<Version> {
 }
 
 fn asset_rank(name: &str, version: &Version, os: &str, arch: &str) -> Option<u8> {
+    if matches!(os, "deb" | "rpm") {
+        let expected = match (os, arch) {
+            ("deb", "x86_64") => format!("XSH_{version}_amd64.deb"),
+            ("deb", "aarch64") => format!("XSH_{version}_arm64.deb"),
+            ("rpm", "x86_64" | "aarch64") => format!("XSH-{version}-1.{arch}.rpm"),
+            _ => return None,
+        };
+        return (name == expected).then_some(0);
+    }
     let prefix = format!("XSH_{version}_");
     let suffix = name.strip_prefix(&prefix)?;
     match (os, arch) {
@@ -123,6 +132,19 @@ fn asset_rank(name: &str, version: &Version, os: &str, arch: &str) -> Option<u8>
         }
         _ => None,
     }
+}
+
+fn installed_package_platform() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        use tauri::utils::{config::BundleType, platform::bundle_type};
+        match bundle_type() {
+            Some(BundleType::Deb) => return "deb",
+            Some(BundleType::Rpm) => return "rpm",
+            _ => {}
+        }
+    }
+    std::env::consts::OS
 }
 
 fn expected_digest(asset: &ReleaseAsset) -> CommandResult<String> {
@@ -257,7 +279,7 @@ pub(crate) async fn check_for_updates(
     let (info, checked) = release_info(
         &app.package_info().version,
         release,
-        std::env::consts::OS,
+        installed_package_platform(),
         std::env::consts::ARCH,
     )?;
     *state.checked.lock().await = checked;
@@ -407,6 +429,7 @@ async fn verify_installer(path: &Path, asset: &ReleaseAsset) -> CommandResult<()
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
 fn launch_installer(path: &Path) -> CommandResult<()> {
     #[cfg(target_os = "windows")]
     {
@@ -451,11 +474,20 @@ pub(crate) async fn install_update(
         .ok_or("请先检查更新并下载安装包。")?;
     let path = checked.downloaded.ok_or("请先完成安装包下载。")?;
     verify_installer(&path, &checked.asset).await?;
-    tauri::async_runtime::spawn_blocking(move || launch_installer(&path))
-        .await
-        .map_err(|error| format!("启动安装程序失败：{error}"))??;
-    app.exit(0);
-    Ok(())
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app;
+        let directory = path.parent().ok_or("无法找到安装包所在目录")?;
+        super::open_local_path(directory.to_path_buf()).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        tauri::async_runtime::spawn_blocking(move || launch_installer(&path))
+            .await
+            .map_err(|error| format!("启动安装程序失败：{error}"))??;
+        app.exit(0);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -537,6 +569,41 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn linux_updates_match_the_installed_package_format_and_architecture() {
+        let v = Version::new(0, 3, 0);
+        for (name, platform, arch) in [
+            ("XSH_0.3.0_amd64.deb", "deb", "x86_64"),
+            ("XSH_0.3.0_arm64.deb", "deb", "aarch64"),
+            ("XSH-0.3.0-1.x86_64.rpm", "rpm", "x86_64"),
+            ("XSH-0.3.0-1.aarch64.rpm", "rpm", "aarch64"),
+        ] {
+            assert_eq!(asset_rank(name, &v, platform, arch), Some(0));
+            assert_eq!(
+                asset_rank(
+                    name,
+                    &v,
+                    if platform == "deb" { "rpm" } else { "deb" },
+                    arch
+                ),
+                None
+            );
+            assert_eq!(
+                asset_rank(
+                    name,
+                    &v,
+                    platform,
+                    if arch == "x86_64" {
+                        "aarch64"
+                    } else {
+                        "x86_64"
+                    }
+                ),
+                None
+            );
+        }
     }
 
     #[test]

@@ -22,12 +22,13 @@ export function SessionBatchEditorModal({ sessions, onApply, onClose }: SessionB
   const [removeTags, setRemoveTags] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const networkSessionCount = sessions.filter(session => session.kind !== "wsl").length;
 
   const apply = async () => {
     const additions = parseTags(addTags);
     const removals = parseTags(removeTags);
     const hasEnvironmentChange = environment !== "__keep__";
-    const hasReconnectChange = autoReconnect !== "keep";
+    const hasReconnectChange = networkSessionCount > 0 && autoReconnect !== "keep";
     if (!hasEnvironmentChange && !hasReconnectChange && additions.length === 0 && removals.length === 0) {
       setError("请至少选择一项需要修改的字段。");
       return;
@@ -72,14 +73,14 @@ export function SessionBatchEditorModal({ sessions, onApply, onClose }: SessionB
                 <option value="">未设置</option>
               </select>
             </label>
-            <label className="field">
-              <span>断线自动重连</span>
+            {networkSessionCount > 0 && <label className="field">
+              <span>断线自动重连{networkSessionCount < sessions.length ? `（${networkSessionCount} 个网络会话）` : ""}</span>
               <select value={autoReconnect} onChange={(event) => setAutoReconnect(event.target.value)}>
                 <option value="keep">保持各会话原值</option>
                 <option value="enabled">开启</option>
                 <option value="disabled">关闭</option>
               </select>
-            </label>
+            </label>}
             <label className="field field-span-2">
               <span>追加标签（逗号分隔）</span>
               <input value={addTags} onChange={(event) => setAddTags(event.target.value)} placeholder="例如：linux, production" />

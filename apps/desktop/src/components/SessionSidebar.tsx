@@ -1,3 +1,4 @@
+import { sessionEndpoint } from "../session-display";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Check,
@@ -5,6 +6,7 @@ import {
   ChevronRight,
   Folder,
   FolderPlus,
+  FileInput,
   ListChecks,
   Keyboard,
   Monitor,
@@ -36,6 +38,7 @@ interface SessionSidebarProps {
   onDiagnose: (session: SavedSession) => void;
   onEdit: (session: SavedSession) => void;
   onCreateSession: () => void;
+  onImportSshConfig: () => void;
   onCollapse?: () => void;
   onCreateRemoteDesktop: () => void;
   onCreateGroup: (parentId: string | null) => void;
@@ -73,6 +76,7 @@ export function SessionSidebar({
   onDiagnose,
   onEdit,
   onCreateSession,
+  onImportSshConfig,
   onCollapse,
   onCreateRemoteDesktop,
   onCreateGroup,
@@ -693,6 +697,7 @@ export function SessionSidebar({
   if (contextTarget?.type === "sidebar") {
     contextItems = [
       { label: "新建会话主机", onClick: onCreateSession },
+      { label: "从 SSH 配置导入…", onClick: onImportSshConfig },
       { label: "新建远程桌面（VNC/RDP）", onClick: onCreateRemoteDesktop },
       { label: "新建目录", onClick: () => onCreateGroup(null) },
     ];
@@ -708,7 +713,7 @@ export function SessionSidebar({
         ]
       : [
           { label: "连接", onClick: () => { setContextTarget(null); onOpen(session); } },
-          { label: "连接诊断", onClick: () => { setContextTarget(null); onDiagnose(session); } },
+          ...(session.kind === "wsl" ? [] : [{ label: "连接诊断", onClick: () => { setContextTarget(null); onDiagnose(session); } }]),
           { label: "编辑", onClick: () => { setContextTarget(null); onEdit(session); } },
           { label: "复制会话", onClick: () => { setContextTarget(null); onDuplicate(session); } },
           { label: session.favorite ? "取消收藏" : "加入收藏", onClick: () => { setContextTarget(null); onToggleFavorite(session); } },
@@ -736,7 +741,8 @@ export function SessionSidebar({
     >
       <header className="host-library-header">
         <h2>会话</h2>
-        <button type="button" className="host-create" aria-label="新建 SSH 会话" onClick={onCreateSession}><Plus size={14} />新建</button>
+        <button type="button" className="host-create" aria-label="新建会话" onClick={onCreateSession}><Plus size={14} />新建</button>
+        <button type="button" className="host-collapse" aria-label="从 SSH 配置导入" title="从 SSH 配置导入" onClick={onImportSshConfig}><FileInput size={16} /></button>
         {onCollapse && <button type="button" className="host-collapse" aria-label="收起会话侧栏" title="收起会话侧栏" onClick={onCollapse}><PanelLeftClose size={16} /></button>}
       </header>
       <div className="sidebar-controls">
@@ -841,7 +847,8 @@ export function SessionSidebar({
           )}
           {visibleSessions.length === 0 && <div className="host-library-empty">
             <span>{normalizedQuery ? "没有匹配的会话" : "尚未保存会话"}</span>
-            <button type="button" onClick={normalizedQuery ? () => { setQuery(""); searchRef.current?.focus(); } : onCreateSession}>{normalizedQuery ? "清空搜索" : "添加 SSH 会话"}</button>
+            <button type="button" onClick={normalizedQuery ? () => { setQuery(""); searchRef.current?.focus(); } : onCreateSession}>{normalizedQuery ? "清空搜索" : "添加会话"}</button>
+            {!normalizedQuery && <button type="button" onClick={onImportSshConfig}>从 SSH 配置导入</button>}
           </div>}
         </section>
       </div>
@@ -904,14 +911,6 @@ function groupPathLabel(group: SessionGroup, groups: SessionGroup[]): string {
     parentId = parent.parentId;
   }
   return names.join(" / ");
-}
-
-function sessionEndpoint(session: SavedSession): string {
-  const desktop = session.remoteDesktop;
-  if (session.kind === "remoteDesktop" && desktop?.transport === "direct") {
-    return `${desktop.kind.toUpperCase()} · ${desktop.targetHost}:${desktop.targetPort ?? (desktop.kind === "vnc" ? 5900 : 3389)}`;
-  }
-  return `${session.username}@${session.host}:${session.port}`;
 }
 
 function clampSidebarWidth(width: number): number {

@@ -32,6 +32,8 @@ pub enum StorageError {
     ConflictingHostKey { host: String, port: u16 },
     #[error("{0}")]
     InvalidImport(String),
+    #[error("{0}")]
+    InvalidSession(String),
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
@@ -141,7 +143,7 @@ impl SessionRepository {
                  SELECT id, group_id, name, host, port, username, proxy_jump, proxy_jump_username,
                  proxy_jump_authentication_json, authentication_json, terminal_json, initial_directory, startup_command,
                  keepalive_seconds, auto_reconnect,
-                 environment, color, notes, favorite, created_at, updated_at, forward_profiles_json, remote_desktop_json, kind
+                 environment, color, notes, favorite, created_at, updated_at, forward_profiles_json, remote_desktop_json, kind, wsl_json
                  FROM sessions
                  WHERE group_id IN (SELECT id FROM descendants)
                  ORDER BY favorite DESC, name COLLATE NOCASE ASC",
@@ -196,7 +198,7 @@ impl SessionRepository {
             "SELECT id, group_id, name, host, port, username, proxy_jump, proxy_jump_username,
              proxy_jump_authentication_json, authentication_json, terminal_json, initial_directory, startup_command,
              keepalive_seconds, auto_reconnect,
-             environment, color, notes, favorite, created_at, updated_at, forward_profiles_json, remote_desktop_json, kind
+             environment, color, notes, favorite, created_at, updated_at, forward_profiles_json, remote_desktop_json, kind, wsl_json
              FROM sessions ORDER BY favorite DESC, name COLLATE NOCASE ASC",
         )?;
         let raw = statement
@@ -221,7 +223,7 @@ impl SessionRepository {
                 "SELECT id, group_id, name, host, port, username, proxy_jump, proxy_jump_username,
                  proxy_jump_authentication_json, authentication_json, terminal_json, initial_directory, startup_command,
                  keepalive_seconds, auto_reconnect,
-                 environment, color, notes, favorite, created_at, updated_at, forward_profiles_json, remote_desktop_json, kind
+                 environment, color, notes, favorite, created_at, updated_at, forward_profiles_json, remote_desktop_json, kind, wsl_json
                  FROM sessions WHERE id = ?1",
                 params![id.to_string()],
                 map_session_row,
@@ -233,7 +235,7 @@ impl SessionRepository {
 
     pub fn create_session(&self, draft: SessionDraft) -> Result<SavedSession> {
         let now = Utc::now();
-        let session = SavedSession {
+        let mut session = SavedSession {
             id: Uuid::new_v4(),
             group_id: draft.group_id,
             name: draft.name.trim().to_owned(),
@@ -247,6 +249,7 @@ impl SessionRepository {
             terminal: draft.terminal,
             forward_profiles: draft.forward_profiles,
             remote_desktop: draft.remote_desktop,
+            wsl: draft.wsl,
             kind: draft.kind,
             initial_directory: draft.initial_directory,
             startup_command: draft.startup_command,
@@ -260,6 +263,7 @@ impl SessionRepository {
             created_at: now,
             updated_at: now,
         };
+        normalize_wsl_session(&mut session)?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
         insert_session(&transaction, &session)?;
@@ -272,7 +276,7 @@ impl SessionRepository {
         let existing = self
             .get_session(id)?
             .ok_or(StorageError::SessionNotFound(id))?;
-        let session = SavedSession {
+        let mut session = SavedSession {
             id,
             group_id: draft.group_id,
             name: draft.name.trim().to_owned(),
@@ -286,6 +290,7 @@ impl SessionRepository {
             terminal: draft.terminal,
             forward_profiles: draft.forward_profiles,
             remote_desktop: draft.remote_desktop,
+            wsl: draft.wsl,
             kind: draft.kind,
             initial_directory: draft.initial_directory,
             startup_command: draft.startup_command,
@@ -299,6 +304,7 @@ impl SessionRepository {
             created_at: existing.created_at,
             updated_at: Utc::now(),
         };
+        normalize_wsl_session(&mut session)?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
         let changed = transaction.execute(
@@ -307,7 +313,7 @@ impl SessionRepository {
              proxy_jump_authentication_json = ?9, authentication_json = ?10, terminal_json = ?11,
              initial_directory = ?12, startup_command = ?13, keepalive_seconds = ?14, auto_reconnect = ?15,
              environment = ?16, color = ?17, notes = ?18, favorite = ?19,
-             updated_at = ?20, forward_profiles_json = ?21, remote_desktop_json = ?22, kind = ?23 WHERE id = ?1",
+             updated_at = ?20, forward_profiles_json = ?21, remote_desktop_json = ?22, kind = ?23, wsl_json = ?24 WHERE id = ?1",
             session_params(&session)?,
         )?;
         if changed == 0 {
@@ -459,6 +465,7 @@ impl SessionRepository {
                     group.sort_order, group.created_at.to_rfc3339(), group.updated_at.to_rfc3339()])?;
         }
         for mut session in bundle.sessions {
+            normalize_wsl_session(&mut session)?;
             let new_id = Uuid::new_v4();
             if sessions.insert(session.id, new_id).is_some() {
                 return Err(StorageError::InvalidImport(
@@ -621,6 +628,10 @@ fn map_session_row(row: &Row<'_>) -> rusqlite::Result<SavedSession> {
             .get::<_, Option<String>>(22)?
             .map(|value| serde_json::from_str::<RemoteDesktopProfile>(&value).map_err(to_sql_error))
             .transpose()?,
+        wsl: row
+            .get::<_, Option<String>>(24)?
+            .map(|s| serde_json::from_str(&s).map_err(to_sql_error))
+            .transpose()?,
         kind: row
             .get::<_, Option<String>>(23)?
             .map(|value| parse_session_kind(&value))
@@ -634,8 +645,47 @@ fn map_session_row(row: &Row<'_>) -> rusqlite::Result<SavedSession> {
 fn parse_session_kind(raw: &str) -> SessionKind {
     match raw.trim().trim_matches('"') {
         "remoteDesktop" => SessionKind::RemoteDesktop,
+        "wsl" => SessionKind::Wsl,
         _ => SessionKind::Ssh,
     }
+}
+
+fn normalize_wsl_session(session: &mut SavedSession) -> Result<()> {
+    if session.kind != SessionKind::Wsl {
+        session.wsl = None;
+        return Ok(());
+    }
+    let profile = session
+        .wsl
+        .as_ref()
+        .ok_or_else(|| StorageError::InvalidSession("WSL 会话缺少发行版配置".into()))?;
+    profile.validate().map_err(StorageError::InvalidSession)?;
+    xsh_domain::WslProfile::validate_directory(session.initial_directory.as_deref())
+        .map_err(StorageError::InvalidSession)?;
+    // Reject hidden identity references before the import transaction restores vault records.
+    if !matches!(
+        session.authentication,
+        AuthenticationMethod::Agent {
+            identity_fingerprint: None
+        }
+    ) || session.proxy_jump_authentication.is_some()
+        || session.remote_desktop.is_some()
+    {
+        return Err(StorageError::InvalidSession(
+            "WSL 会话包含不适用的认证或远程桌面配置".into(),
+        ));
+    }
+    session.host.clear();
+    session.username.clear();
+    session.port = 0;
+    session.keepalive_seconds = 0;
+    session.proxy_jump = None;
+    session.proxy_jump_username = None;
+    session.forward_profiles.clear();
+    session.startup_command = None;
+    session.terminal.tmux_session = None;
+    session.auto_reconnect = false;
+    Ok(())
 }
 
 fn insert_session(connection: &Connection, session: &SavedSession) -> Result<()> {
@@ -644,8 +694,8 @@ fn insert_session(connection: &Connection, session: &SavedSession) -> Result<()>
          (id, group_id, name, host, port, username, proxy_jump, proxy_jump_username,
          proxy_jump_authentication_json, authentication_json, terminal_json, initial_directory, startup_command,
           keepalive_seconds, auto_reconnect, environment, color, notes, favorite, created_at, updated_at,
-          forward_profiles_json, remote_desktop_json, kind)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+          forward_profiles_json, remote_desktop_json, kind, wsl_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
         params![
             session.id.to_string(),
             session.group_id.map(|id| id.to_string()),
@@ -679,12 +729,13 @@ fn insert_session(connection: &Connection, session: &SavedSession) -> Result<()>
                 .map(serde_json::to_string)
                 .transpose()?,
             serde_json::to_string(&session.kind)?,
+            session.wsl.as_ref().map(serde_json::to_string).transpose()?,
         ],
     )?;
     Ok(())
 }
 
-fn session_params(session: &SavedSession) -> Result<[rusqlite::types::Value; 23]> {
+fn session_params(session: &SavedSession) -> Result<[rusqlite::types::Value; 24]> {
     use rusqlite::types::Value;
     Ok([
         Value::Text(session.id.to_string()),
@@ -751,6 +802,13 @@ fn session_params(session: &SavedSession) -> Result<[rusqlite::types::Value; 23]
             .transpose()?
             .unwrap_or(Value::Null),
         Value::Text(serde_json::to_string(&session.kind)?),
+        Value::from(
+            session
+                .wsl
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+        ),
     ])
 }
 
@@ -784,6 +842,7 @@ fn ensure_session_columns(connection: &Connection) -> Result<()> {
             "remote_desktop_json",
             "ALTER TABLE sessions ADD COLUMN remote_desktop_json TEXT",
         ),
+        ("wsl_json", "ALTER TABLE sessions ADD COLUMN wsl_json TEXT"),
         (
             "kind",
             "ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'ssh'",
@@ -903,6 +962,7 @@ mod tests {
             terminal: TerminalProfile::default(),
             forward_profiles: Vec::new(),
             remote_desktop: None,
+            wsl: None,
             initial_directory: Some("/srv/app".into()),
             startup_command: Some("uname -a".into()),
             keepalive_seconds: 30,
@@ -913,6 +973,72 @@ mod tests {
             tags: vec!["api".into(), "Linux".into(), "API".into()],
             favorite: true,
         }
+    }
+
+    #[test]
+    fn wsl_profile_survives_edit_export_and_import() {
+        let source = SessionRepository::in_memory().unwrap();
+        let mut wsl = draft(None);
+        wsl.kind = SessionKind::Wsl;
+        wsl.authentication = AuthenticationMethod::Agent {
+            identity_fingerprint: None,
+        };
+        wsl.wsl = Some(xsh_domain::WslProfile {
+            distribution: "Ubuntu-22.04".into(),
+            username: None,
+        });
+        let created = source.create_session(wsl.clone()).unwrap();
+        assert!(created.host.is_empty() && created.username.is_empty());
+        assert_eq!(created.port, 0);
+        assert!(created.startup_command.is_none() && !created.auto_reconnect);
+        wsl.wsl.as_mut().unwrap().username = Some("dev".into());
+        source.update_session(created.id, wsl.clone()).unwrap();
+        let bundle = source.export_bundle(false).unwrap();
+        assert_eq!(bundle.sessions[0].wsl, wsl.wsl);
+        let target = SessionRepository::in_memory().unwrap();
+        target
+            .import_bundle(bundle, Uuid::new_v4(), "wsl", |_, _| Ok("restored".into()))
+            .unwrap();
+        let imported = target.list_sessions().unwrap().pop().unwrap();
+        assert_ne!(imported.id, created.id);
+        assert_eq!(imported.kind, SessionKind::Wsl);
+        assert_eq!(imported.wsl, wsl.wsl);
+        assert_eq!(imported.initial_directory, wsl.initial_directory);
+    }
+
+    #[test]
+    fn wsl_rejects_unsafe_paths_and_hidden_credentials_before_vault_restore() {
+        let source = SessionRepository::in_memory().unwrap();
+        let mut wsl = draft(None);
+        wsl.kind = SessionKind::Wsl;
+        wsl.wsl = Some(xsh_domain::WslProfile {
+            distribution: "Ubuntu".into(),
+            username: None,
+        });
+        assert!(source.create_session(wsl.clone()).is_err());
+        wsl.authentication = AuthenticationMethod::Agent {
+            identity_fingerprint: None,
+        };
+        wsl.initial_directory = Some("C:/Windows".into());
+        assert!(source.create_session(wsl.clone()).is_err());
+        wsl.initial_directory = None;
+        wsl.wsl.as_mut().unwrap().distribution = "../Other".into();
+        assert!(source.create_session(wsl.clone()).is_err());
+        wsl.wsl.as_mut().unwrap().distribution = "Debian".into();
+        source.create_session(wsl).unwrap();
+        let mut bundle = source.export_bundle(false).unwrap();
+        bundle.sessions[0].proxy_jump_authentication = Some(AuthenticationMethod::Password {
+            credential_ref: Some("secret".into()),
+        });
+        let target = SessionRepository::in_memory().unwrap();
+        assert!(
+            target
+                .import_bundle(bundle, Uuid::new_v4(), "bad", |_, _| panic!(
+                    "invalid import must not restore vault records"
+                ))
+                .is_err()
+        );
+        assert!(target.list_sessions().unwrap().is_empty());
     }
 
     #[test]

@@ -1085,7 +1085,7 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1111,6 +1111,7 @@ dependencies = [
  "xsh-sftp",
  "xsh-ssh",
  "xsh-storage",
+ "xsh-wsl",
  "zeroize",
 ]
 
@@ -4830,6 +4831,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook-registry"
+version = "1.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+dependencies = [
+ "errno",
+ "libc",
+]
+
+[[package]]
 name = "signature"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5681,6 +5692,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
@@ -7088,18 +7100,19 @@ dependencies = [
 
 [[package]]
 name = "xsh-domain"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+ "tokio",
  "uuid",
 ]
 
 [[package]]
 name = "xsh-rdp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cmake",
  "flate2",
@@ -7116,7 +7129,7 @@ dependencies = [
 
 [[package]]
 name = "xsh-security"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2",
@@ -7132,7 +7145,7 @@ dependencies = [
 
 [[package]]
 name = "xsh-sftp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "futures",
@@ -7151,10 +7164,11 @@ dependencies = [
 
 [[package]]
 name = "xsh-ssh"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "glob",
  "russh",
  "serde",
  "ssh-key 0.6.7",
@@ -7168,13 +7182,23 @@ dependencies = [
 
 [[package]]
 name = "xsh-storage"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "rusqlite",
  "serde_json",
  "thiserror 2.0.18",
  "uuid",
+ "xsh-domain",
+]
+
+[[package]]
+name = "xsh-wsl"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "tokio",
+ "windows-sys 0.61.2",
  "xsh-domain",
 ]
 

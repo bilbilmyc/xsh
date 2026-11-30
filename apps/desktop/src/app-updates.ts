@@ -45,6 +45,10 @@ export function useAppUpdate() {
   return useSyncExternalStore(subscribe, getSnapshot);
 }
 
+export function isLinuxPackage(name: string | null | undefined) {
+  return name?.endsWith(".deb") || name?.endsWith(".rpm") || false;
+}
+
 export async function checkForUpdates({ force = false }: { force?: boolean } = {}) {
   if (["checking", "downloading", "installing"].includes(snapshot.phase)) return;
   if (snapshot.phase === "ready" && !force) return;
@@ -78,6 +82,7 @@ export async function installUpdate() {
   try {
     rememberUpdateTarget(localStorage, snapshot.info?.latestVersion ?? null);
     await invoke<void>("install_update");
+    if (isLinuxPackage(snapshot.info?.downloadName)) update({ phase: "ready" });
   } catch (caught) {
     rememberUpdateTarget(localStorage, null);
     update({ phase: "ready", error: String(caught) });

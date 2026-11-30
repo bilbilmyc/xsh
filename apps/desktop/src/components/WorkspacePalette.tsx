@@ -1,3 +1,4 @@
+import { sessionEndpoint } from "../session-display";
 import { useEffect, useId, useMemo, useState } from "react";
 import { CornerDownLeft, Layers, Search, Server, X } from "lucide-react";
 import type { SavedSession } from "../types";
@@ -12,7 +13,7 @@ function endpoint(session: SavedSession) {
   if (session.kind === "remoteDesktop" && desktop) {
     return `${desktop.kind.toUpperCase()} · ${desktop.targetHost}:${desktop.targetPort ?? (desktop.kind === "vnc" ? 5900 : 3389)}`;
   }
-  return `${session.username}@${session.host}:${session.port}`;
+  return sessionEndpoint(session);
 }
 
 export function WorkspacePalette({ menus, tabs, sessions, onFocusTab, onOpen, onClose }: {

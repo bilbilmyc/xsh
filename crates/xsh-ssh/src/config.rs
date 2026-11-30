@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, anyhow};
+use glob::{MatchOptions, Pattern};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::env;
@@ -35,12 +36,19 @@ struct HostOptions {
     port: Option<u16>,
     username: Option<String>,
     identity_files: Vec<PathBuf>,
-    proxy_jump: Option<String>,
+    proxy: Option<ProxySetting>,
+}
+
+#[derive(Debug, Clone)]
+enum ProxySetting {
+    Direct,
+    Jump(String),
+    Command,
 }
 
 #[derive(Debug)]
 enum Directive {
-    Host(Vec<String>),
+    Host(Vec<String>, PathBuf),
     Match(Vec<(String, Vec<String>)>),
     Inactive,
     Include(Vec<Directive>),
@@ -50,21 +58,29 @@ enum Directive {
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshConfigPreview {
+    pub source_path: PathBuf,
+    pub exists: bool,
     pub entries: Vec<SshConfigEntry>,
     pub warnings: Vec<String>,
 }
 
 #[derive(Default)]
 struct Configuration {
+    source_path: PathBuf,
+    exists: bool,
     directives: Vec<Directive>,
-    aliases: Vec<(String, PathBuf)>,
+    aliases: Vec<String>,
     warnings: Vec<String>,
 }
 
 impl Configuration {
     fn read(path: &Path) -> Result<Self> {
-        let mut config = Self::default();
-        if path.try_exists()? {
+        let mut config = Self {
+            source_path: path.to_owned(),
+            exists: path.try_exists()?,
+            ..Self::default()
+        };
+        if config.exists {
             let base = path.parent().unwrap_or_else(|| Path::new("."));
             config.directives = config.parse_file(path, base, &mut HashSet::new())?;
         }
@@ -107,12 +123,12 @@ impl Configuration {
                         if !self
                             .aliases
                             .iter()
-                            .any(|(name, _)| name.eq_ignore_ascii_case(alias))
+                            .any(|name| name.eq_ignore_ascii_case(alias))
                         {
-                            self.aliases.push((alias.clone(), path.to_owned()));
+                            self.aliases.push(alias.clone());
                         }
                     }
-                    directives.push(Directive::Host(patterns));
+                    directives.push(Directive::Host(patterns, path.to_owned()));
                 }
                 "match" => match parse_match(value) {
                     Ok(criteria) => {
@@ -160,13 +176,13 @@ impl Configuration {
             port: explicit_port,
             ..Default::default()
         };
-        let mut declared = false;
+        let mut declared_in = None;
         evaluate(
             &self.directives,
             alias,
             default_user,
             &mut options,
-            &mut declared,
+            &mut declared_in,
         )?;
         let hostname = options
             .hostname
@@ -204,6 +220,14 @@ impl Configuration {
                 PathBuf::from(result)
             })
             .collect::<Vec<_>>();
+        let (proxy_jump, route_error) = match options.proxy {
+            Some(ProxySetting::Jump(value)) => (Some(value), None),
+            Some(ProxySetting::Command) => (
+                None,
+                Some(format!("{alias} 使用了 XSH 无法导入的 ProxyCommand")),
+            ),
+            _ => (None, None),
+        };
         Ok((
             SshConfigEntry {
                 alias: alias.to_owned(),
@@ -212,15 +236,13 @@ impl Configuration {
                 username,
                 identity_file: identity_files.first().cloned(),
                 identity_files,
-                proxy_jump: options
-                    .proxy_jump
-                    .filter(|p| !p.eq_ignore_ascii_case("none")),
-                source_path: PathBuf::new(),
+                proxy_jump,
+                source_path: declared_in.map(Path::to_owned).unwrap_or_default(),
                 proxy_route: vec![],
                 configured_jump_identity_file: None,
-                route_error: None,
+                route_error,
             },
-            declared,
+            declared_in.is_some(),
         ))
     }
 
@@ -279,6 +301,9 @@ impl Configuration {
                 .and_then(|b| b.username_override.as_deref())
                 .or(user);
             let entry = self.jump_host(&alias, account, port, default_user)?;
+            if let Some(error) = entry.route_error {
+                anyhow::bail!("{error}");
+            }
             if seen.len() >= 16 || !seen.insert((entry.hostname.to_ascii_lowercase(), entry.port)) {
                 anyhow::bail!(
                     "ProxyJump cycle or 16-hop limit at {}:{}",
@@ -316,7 +341,7 @@ impl Configuration {
             && self
                 .aliases
                 .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(alias))
+                .any(|name| name.eq_ignore_ascii_case(alias))
             && let Some(local) =
                 current_username().filter(|user| !user.is_empty() && user != target_user)
         {
@@ -332,12 +357,11 @@ impl Configuration {
     fn preview(&self) -> Result<SshConfigPreview> {
         let mut entries = Vec::new();
         let local_user = current_username().unwrap_or_default();
-        for (alias, path) in &self.aliases {
+        for alias in &self.aliases {
             let (mut entry, declared) = self.host(alias, None, None, &local_user)?;
             if !declared {
                 continue;
             }
-            entry.source_path = path.clone();
             if let Some(jump) = entry.proxy_jump.as_deref() {
                 let mut route = Vec::new();
                 match self.route(
@@ -360,6 +384,8 @@ impl Configuration {
             entries.push(entry);
         }
         Ok(SshConfigPreview {
+            source_path: self.source_path.clone(),
+            exists: self.exists,
             entries,
             warnings: self.warnings.clone(),
         })
@@ -406,19 +432,21 @@ fn matches_patterns(patterns: &[String], value: &str, fold_case: bool) -> bool {
     positive
 }
 
-fn evaluate(
-    nodes: &[Directive],
+fn evaluate<'a>(
+    nodes: &'a [Directive],
     alias: &str,
     default_user: &str,
     opts: &mut HostOptions,
-    declared: &mut bool,
+    declared_in: &mut Option<&'a Path>,
 ) -> Result<()> {
     let mut active = true;
     for node in nodes {
         match node {
-            Directive::Host(pats) => {
+            Directive::Host(pats, path) => {
                 active = matches_patterns(pats, alias, true);
-                *declared |= active && pats.iter().any(|p| p.eq_ignore_ascii_case(alias));
+                if active && pats.iter().any(|p| p.eq_ignore_ascii_case(alias)) {
+                    declared_in.get_or_insert(path);
+                }
             }
             Directive::Match(criteria) => {
                 let local = current_username().unwrap_or_default();
@@ -434,7 +462,7 @@ fn evaluate(
             }
             Directive::Inactive => active = false,
             Directive::Include(children) if active => {
-                evaluate(children, alias, default_user, opts, declared)?
+                evaluate(children, alias, default_user, opts, declared_in)?
             }
             Directive::Option(k, v) if active => apply_option(opts, k, v)?,
             _ => {}
@@ -577,12 +605,13 @@ fn parse_jump_address(value: &str) -> Result<(String, Option<u16>)> {
 /// The one true home-directory probe; the Tauri layer and every xsh-ssh
 /// module use this so USERPROFILE/HOME fallbacks cannot drift apart.
 pub fn user_home_directory() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        env::var_os("USERPROFILE").map(PathBuf::from)
-    }
-    #[cfg(not(windows))]
-    { env::var_os("HOME").map(PathBuf::from) }.or_else(|| env::var_os("HOME").map(PathBuf::from))
+    env::home_dir()
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+        })
 }
 
 fn split_directive(line: &str) -> Option<(&str, &str)> {
@@ -612,8 +641,18 @@ fn apply_option(options: &mut HostOptions, key: &str, raw_value: &str) -> Result
                 options.identity_files.push(path);
             }
         }
-        "proxyjump" => {
-            options.proxy_jump.get_or_insert(value);
+        key @ ("proxyjump" | "proxycommand") if options.proxy.is_none() => {
+            // OpenSSH uses the first of ProxyCommand and ProxyJump. Commands
+            // are never executed or included in the preview (they may contain secrets).
+            options.proxy = Some(
+                if value.eq_ignore_ascii_case("none") && tokenize(raw_value).len() == 1 {
+                    ProxySetting::Direct
+                } else if key == "proxyjump" {
+                    ProxySetting::Jump(value)
+                } else {
+                    ProxySetting::Command
+                },
+            );
         }
         "port" if options.port.is_none() => {
             if let Ok(port) = value.parse::<u16>() {
@@ -702,41 +741,48 @@ fn resolve_include_paths(value: &str, base_directory: &Path) -> Result<Vec<PathB
     let mut paths = Vec::new();
     for raw_pattern in tokenize(value) {
         let path = expand_path(&raw_pattern);
-        let pattern = if path.is_absolute() {
-            path
-        } else {
-            base_directory.join(path)
-        };
-        let parent = pattern.parent().unwrap_or_else(|| Path::new("."));
-        let file_pattern = pattern
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
-        if !has_pattern_syntax(file_pattern) {
-            if pattern.is_file() {
-                paths.push(pattern);
+        let mut matches = vec![base_directory.to_owned()];
+        for component in path.components() {
+            let name = component.as_os_str();
+            if let Some(text) = name.to_str().filter(|s| s.contains(['*', '?', '['])) {
+                // Glob each path component separately. OpenSSH's ** is an
+                // ordinary wildcard, and wildcard directories are supported.
+                let mut simple = String::new();
+                for ch in text.chars() {
+                    if ch != '*' || !simple.ends_with('*') {
+                        simple.push(ch);
+                    }
+                }
+                let pattern = Pattern::new(&simple)
+                    .with_context(|| format!("invalid SSH config Include pattern {text}"))?;
+                let mut expanded = Vec::new();
+                for directory in matches.into_iter().filter(|dir| dir.is_dir()) {
+                    for entry in fs::read_dir(&directory).with_context(|| {
+                        format!("reading SSH config directory {}", directory.display())
+                    })? {
+                        let entry = entry?;
+                        let options = MatchOptions {
+                            case_sensitive: !cfg!(windows),
+                            require_literal_separator: true,
+                            require_literal_leading_dot: true,
+                        };
+                        if entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|s| pattern.matches_with(s, options))
+                        {
+                            expanded.push(entry.path());
+                        }
+                    }
+                }
+                matches = expanded;
+            } else {
+                for candidate in &mut matches {
+                    candidate.push(name);
+                }
             }
-            continue;
         }
-        if !parent.try_exists()? {
-            continue;
-        }
-        let mut matches = fs::read_dir(parent)
-            .with_context(|| {
-                format!(
-                    "failed to read SSH config include directory {}",
-                    parent.display()
-                )
-            })?
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|candidate| candidate.is_file())
-            .filter(|candidate| {
-                candidate
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| wildcard_match(file_pattern, name, cfg!(windows)))
-            })
-            .collect::<Vec<_>>();
+        matches.retain(|p| p.is_file());
         matches.sort();
         paths.extend(matches);
     }
@@ -880,6 +926,86 @@ mod tests {
         assert_eq!(app.identity_files.len(), 2);
         assert_eq!(app.identity_file.as_ref(), app.identity_files.first());
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn preview_distinguishes_missing_and_empty_user_files() {
+        let path = temp_config_path();
+        let missing = Configuration::read(&path).unwrap().preview().unwrap();
+        assert_eq!(missing.source_path, path);
+        assert!(!missing.exists);
+        fs::write(&path, "Host *\n User service\n").unwrap();
+        let empty = Configuration::read(&path).unwrap().preview().unwrap();
+        assert_eq!(empty.source_path, path);
+        assert!(empty.exists);
+        assert!(empty.entries.is_empty());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn includes_directory_globs_in_lexical_order_and_keeps_the_source_path() {
+        let dir = temp_config_directory();
+        let config = dir.join("config");
+        let hosts = dir.join("office keys");
+        let first = hosts.join("a/02-host.conf");
+        for group in ["z", ".hidden", "a"] {
+            let group_dir = hosts.join(group);
+            fs::create_dir_all(&group_dir).unwrap();
+            fs::write(
+                group_dir.join("02-host.conf"),
+                format!("Host work\n User {group}\n"),
+            )
+            .unwrap();
+            fs::write(group_dir.join("ignore.txt"), "Host excluded\n").unwrap();
+        }
+        fs::write(dir.join("inactive"), "Host work\n User wrong\n").unwrap();
+        fs::write(&config, "Host unrelated-*\n Include inactive\nHost *\n Include \"office keys/*/[0-9]?-*.conf\"\n").unwrap();
+        let preview = Configuration::read(&config).unwrap().preview().unwrap();
+        assert_eq!(preview.entries.len(), 1);
+        let entry = &preview.entries[0];
+        assert_eq!(entry.source_path, first);
+        assert_eq!(entry.username, "a");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn proxy_command_and_proxy_jump_compete_in_order_for_targets_and_hops() {
+        let path = temp_config_path();
+        fs::write(&path, "Host gateway\n ProxyCommand private-tool secret\nHost blocked\n ProxyJump gateway\nHost bypass\n ProxyCommand none\n ProxyJump gateway\nHost jump-first\n ProxyJump edge\n ProxyCommand private-tool secret\nHost edge\n HostName edge.local\n").unwrap();
+        let entries = SshConfigEntry::read_from(&path).unwrap();
+        let get = |name| entries.iter().find(|e| e.alias == name).unwrap();
+        for alias in ["gateway", "blocked"] {
+            let error = get(alias).route_error.as_ref().unwrap();
+            assert!(error.contains("ProxyCommand"));
+            assert!(!error.contains("secret"));
+        }
+        assert!(get("bypass").proxy_jump.is_none());
+        assert!(get("bypass").route_error.is_none());
+        assert_eq!(get("jump-first").proxy_route[0].host, "edge.local");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preserves_quoted_windows_identity_paths_and_expands_tilde_backslashes() {
+        let path = temp_config_path();
+        fs::write(
+            &path,
+            r#"Host windows
+  IdentityFile "C:\Users\Example User\.ssh\work"
+  IdentityFile ~\.ssh\backup
+"#,
+        )
+        .unwrap();
+        let entry = SshConfigEntry::read_from(&path).unwrap().remove(0);
+        assert_eq!(
+            entry.identity_files,
+            [
+                PathBuf::from(r"C:\Users\Example User\.ssh\work"),
+                user_home_directory().unwrap().join(r".ssh\backup"),
+            ]
+        );
+        fs::remove_file(path).unwrap();
     }
 
     fn temp_config_path() -> PathBuf {

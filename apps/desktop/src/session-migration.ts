@@ -16,9 +16,9 @@ export interface MigrationCheck {
   session: string;
   host: string;
   jump: boolean;
-  kind: "file" | "certificate" | "agent" | "login";
+  kind: "file" | "certificate" | "agent" | "login" | "wsl";
   source: string;
-  status: "readable" | "missingFile" | "agentUnavailable" | "available" | "missingIdentity" | "saved" | "interactive" | "routeConfig";
+  status: "readable" | "missingFile" | "agentUnavailable" | "available" | "missingIdentity" | "saved" | "interactive" | "routeConfig" | "wslInstalled" | "wslMissing" | "wslUnavailable";
 }
 export interface MigrationPreview {
   digest: string;

@@ -56,6 +56,8 @@ export const api = {
     invoke<void>("trust_session_host_key", { sessionId, approval }),
 
   listSessions: () => invoke<SavedSession[]>("list_sessions"),
+  listWslDistributions: () => invoke<string[]>("list_wsl_distributions"),
+  openWslDirectory: (sessionId: Uuid) => invoke<void>("open_wsl_directory", { sessionId }),
   listSshAgentKeys: () => invoke<SshAgentKey[]>("list_ssh_agent_keys"),
   getSshKeyDefaults: () => invoke<SshKeyDefaults>("get_ssh_key_defaults"),
   listSshConfigEntries: () => invoke<SshConfigPreview>("list_ssh_config_entries"),

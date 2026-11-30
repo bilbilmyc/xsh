@@ -5,3 +5,7 @@ export function isMacOS(): boolean {
 }
 
 export const IS_MACOS = isMacOS();
+
+export function isWindows(): boolean {
+  return /^win/i.test(navigator.platform) || /Windows NT/i.test(navigator.userAgent);
+}

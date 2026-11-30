@@ -3,11 +3,9 @@ pub mod config;
 mod host_resources;
 pub use host_resources::HostResources;
 pub mod known_hosts;
-mod output_flow;
 
 use anyhow::{Context, anyhow, bail};
 use config::resolve_proxy_jump_async;
-use output_flow::{TERMINAL_OUTPUT_CHUNK_BYTES, TerminalOutputFlow};
 use russh::client;
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::{AgentClient, AgentStream};
@@ -24,6 +22,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use uuid::Uuid;
+use xsh_domain::output_flow::{TERMINAL_OUTPUT_CHUNK_BYTES, TerminalOutputFlow};
 use xsh_domain::{
     AuthChallenge, ConnectionId, ConnectionState, ForwardKind, ForwardProfile, HostKeyApproval,
     HostKeyRole, KnownHost, SessionId, TerminalEvent, TerminalProfile,
