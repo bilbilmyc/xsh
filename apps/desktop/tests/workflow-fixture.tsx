@@ -75,7 +75,7 @@ function Fixture() {
   const [settings, setSettings] = useState(true);
   const [notice, setNotice] = useState("");
   applyPreferences(preferences);
-  if (scenario === "workspace-tools" || scenario === "ssh-config") return <App />;
+  if (scenario === "workspace-tools" || scenario === "ssh-config" || scenario === "session-moves") return <App />;
   if (scenario === "sftp-browser") return <SftpPanel session={session} expanded globalTransferConcurrency={2} onClose={() => {}} />;
   if (scenario.endsWith("terminal-flow")) return <>
     <button onClick={() => setVisible(!visible)}>切换终端可见性</button>
@@ -126,6 +126,19 @@ if (scenario === "workspace-tools") {
   api.hostResources = async () => {
     if (++qa.reads === 1) throw new Error("模拟采样超时");
     return { load: [0.1, 0.2, 0.3], memoryTotalKib: 2097152, memoryAvailableKib: 1048576, rootDiskPercent: 42 };
+  };
+}
+if (scenario === "session-moves") {
+  Object.assign(Reflect.get(window, "__TAURI_INTERNALS__"), { metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } } });
+  api.listGroups = async () => ["first", "second"].map((id, sortOrder) => ({
+    id, name: id, parentId: null, color: null, sortOrder, createdAt: "", updatedAt: "",
+  }));
+  let saved = ["a", "b", "c", "d"].map((id): SavedSession => ({ ...session, kind: "ssh", remoteDesktop: null, id, name: id }));
+  api.listSessions = async () => saved;
+  api.updateSession = async (id, draft) => {
+    const updated = { ...draft, id, createdAt: "", updatedAt: "" };
+    saved = saved.map(item => item.id === id ? updated : item);
+    return updated;
   };
 }
 if (scenario === "ssh-config") {

@@ -45,8 +45,7 @@ interface SessionSidebarProps {
   onDuplicate: (session: SavedSession) => void;
   onToggleFavorite: (session: SavedSession) => void;
   onDeleteSession: (session: SavedSession) => void;
-  onMoveSession: (session: SavedSession, groupId: string | null) => void | Promise<void>;
-  onMoveSessions: (sessions: SavedSession[], groupId: string | null) => void | Promise<void>;
+  onMoveSessions: (sessions: SavedSession[], groupId: string | null) => Promise<Set<string>>;
   onSetFavorite: (sessions: SavedSession[], favorite: boolean) => void | Promise<void>;
   onDeleteSessions: (sessions: SavedSession[]) => void | Promise<void>;
   onBatchEdit: (sessions: SavedSession[]) => void;
@@ -83,7 +82,6 @@ export function SessionSidebar({
   onDuplicate,
   onToggleFavorite,
   onDeleteSession,
-  onMoveSession,
   onMoveSessions,
   onSetFavorite,
   onDeleteSessions,
@@ -263,22 +261,27 @@ export function SessionSidebar({
     return target.dataset.xshDropGroup;
   };
 
-  const moveSessionIds = (draggedIds: string[], groupId: string | null) => {
+  const moveSessions = async (moving: SavedSession[], groupId: string | null) => {
+    const atDestination = await onMoveSessions(moving, groupId);
+    setSelectedSessionIds(current => new Set([...current].filter(id => !atDestination.has(id))));
+    const anchorId = selectionAnchor.current?.dataset.sessionId;
+    if (anchorId && atDestination.has(anchorId)) selectionAnchor.current = null;
+    return atDestination;
+  };
+
+  const moveSessionIds = async (draggedIds: string[], groupId: string | null) => {
     const movingIds = draggedIds.length > 0 ? draggedIds : [...draggedSessionIds];
     const moving = sessions.filter((candidate) => movingIds.includes(candidate.id));
     const changed = moving.filter((session) => session.groupId !== groupId);
-    if (changed.length === 1) {
-      void onMoveSession(changed[0], groupId);
-    } else if (changed.length > 1) {
-      void onMoveSessions(changed, groupId);
-    }
-    if (changed.length > 0) {
+    resetDragState();
+    if (changed.length === 0) return;
+    const atDestination = await moveSessions(moving, groupId);
+    if (atDestination.size === moving.length) {
       const destination = groupId
         ? groups.find((group) => group.id === groupId)?.name ?? "目录"
         : "未分类";
       setDropFeedback(`${changed.length} 个会话已移动到「${destination}」`);
     }
-    resetDragState();
   };
 
   // The handlers are rebuilt each render so they always see the latest
@@ -312,7 +315,7 @@ export function SessionSidebar({
         (event.target as HTMLElement | null)?.closest?.(".group-toggle"),
       );
       suppressNextClickRef.current = false;
-      moveSessionIds(
+      void moveSessionIds(
         pointerDraggedSessionIdsRef.current,
         targetGroupKey === "__ungrouped__" ? null : targetGroupKey,
       );
@@ -347,7 +350,7 @@ export function SessionSidebar({
     if (!isSessionDrag(event) && draggedSessionId === null) return;
     event.preventDefault();
     event.stopPropagation();
-    moveSessionIds(readDraggedSessionIds(event), groupId);
+    void moveSessionIds(readDraggedSessionIds(event), groupId);
   };
 
   const handleGroupDragOver = (event: React.DragEvent, groupId: string) => {
@@ -770,7 +773,7 @@ export function SessionSidebar({
                 const value = event.target.value;
                 setBatchGroupId("");
                 if (!value) return;
-                void onMoveSessions(selectedSessions, value === "__ungrouped__" ? null : value);
+                void moveSessions(selectedSessions, value === "__ungrouped__" ? null : value);
               }}
             >
               <option value="">移动到…</option>

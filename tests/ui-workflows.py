@@ -326,6 +326,46 @@ with sync_playwright() as playwright:
         page.evaluate("window.__qa.exitShell(0)")
         expect(startup).to_have_count(0)
 
+    def consecutive_session_moves(page, drag):
+        sidebar = page.locator(".session-sidebar")
+        for batch, destination in [(("a", "b"), "first"), (("c", "d"), "second")]:
+            for session_id in batch:
+                row = sidebar.locator(f'[data-session-id="{session_id}"]')
+                row.click(modifiers=["Control"])
+            if drag:
+                row.drag_to(sidebar.locator(f'.group-row[data-xsh-drop-group="{destination}"]'))
+            else:
+                sidebar.get_by_role("combobox", name="批量移动到目录").select_option(destination)
+            group = sidebar.locator(f'.group-children[data-xsh-drop-group="{destination}"]')
+            for session_id in batch:
+                expect(group.locator(f'[data-session-id="{session_id}"]')).to_be_visible()
+        for destination in ["first", "second"]:
+            expect(sidebar.locator(f'.group-children[data-xsh-drop-group="{destination}"] .session-row')).to_have_count(2)
+        expect(sidebar.locator('.session-row[aria-pressed="true"]')).to_have_count(0)
+
+    def retry_session_move(page):
+        page.evaluate("""async () => {
+            const { api } = await import('/src/api.ts');
+            const update = api.updateSession;
+            api.updateSession = async (id, draft) => {
+                if (id === 'b') {
+                    api.updateSession = update;
+                    throw new Error('模拟保存失败');
+                }
+                return update(id, draft);
+            };
+        }""")
+        sidebar = page.locator(".session-sidebar")
+        for session_id in ["a", "b", "c"]:
+            sidebar.locator(f'[data-session-id="{session_id}"]').click(modifiers=["Control"])
+        move = sidebar.get_by_role("combobox", name="批量移动到目录")
+        move.select_option("first")
+        expect(sidebar.locator('[data-session-id="a"]')).to_have_attribute("aria-pressed", "false")
+        expect(sidebar.locator('.ungrouped-block .session-row[aria-pressed="true"]')).to_have_count(2)
+        move.select_option("first")
+        expect(sidebar.locator('.group-children[data-xsh-drop-group="first"] .session-row')).to_have_count(3)
+        expect(sidebar.locator('.session-row[aria-pressed="true"]')).to_have_count(0)
+
     def ssh_config_import(page):
         assert page.evaluate("window.__config.reads") == 0
         open_config = page.locator(".host-library-header").get_by_role("button", name="从 SSH 配置导入")
@@ -844,6 +884,9 @@ with sync_playwright() as playwright:
         expect(label).to_have_value("")
         expect(command).to_have_value("")
 
+    run("consecutive Ctrl selections move separate batches via dropdown", "session-moves", lambda page: consecutive_session_moves(page, False))
+    run("consecutive Ctrl selections move separate batches via drag", "session-moves", lambda page: consecutive_session_moves(page, True))
+    run("partial move keeps pending sessions selected for retry", "session-moves", retry_session_move)
     run("PTY writes remain ordered under IPC delay and discard queued input on reconnect", "workspace-tools", ordered_terminal_input)
     run("local command input stays responsive, bound to its connection and sends once", "workspace-tools", local_command_input)
     run("batch output, exit codes, unknown results and explicit retry selection", "workspace-tools", batch_results)

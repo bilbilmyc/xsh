@@ -1448,33 +1448,30 @@ function App() {
     setTabs((current) => current.map((tab) => tab.session.id === saved.id ? { ...tab, session: saved } : tab));
   };
 
-  const moveSessionToGroup = async (session: SavedSession, groupId: string | null) => {
-    if (session.groupId === groupId) return;
-    try {
-      await api.updateSession(session.id, sessionDraft(session, { groupId }));
-      await refresh();
-      setToast(groupId ? `会话“${session.name}”已移动到目录。` : `会话“${session.name}”已移到未分类。`);
-    } catch (error) {
-      setToast(`移动会话失败：${String(error)}`);
-    }
-  };
-
   const moveSessionsToGroup = async (selectedSessions: SavedSession[], groupId: string | null) => {
     const changed = selectedSessions.filter((session) => session.groupId !== groupId);
+    const atDestination = new Set(selectedSessions.filter(session => session.groupId === groupId).map(session => session.id));
     if (changed.length === 0) {
       setToast("选中的会话已经位于该目录。");
-      return;
+      return atDestination;
     }
+    const subject = changed.length === 1 ? `会话“${changed[0].name}”` : `${changed.length} 个会话`;
+    let message = `${subject}已移到${groupId ? "目录" : "未分类"}。`;
     try {
       for (const session of changed) {
         await api.updateSession(session.id, sessionDraft(session, { groupId }));
+        atDestination.add(session.id);
       }
-      await refresh();
-      setToast(groupId ? `已移动 ${changed.length} 个会话到目录。` : `已将 ${changed.length} 个会话移到未分类。`);
     } catch (error) {
-      await refresh();
-      setToast(`批量移动未完全完成：${String(error)}`);
+      message = selectedSessions.length === 1 ? `移动会话失败：${String(error)}` : `批量移动未完全完成：${String(error)}`;
     }
+    try {
+      await refresh();
+    } catch (error) {
+      message += ` 刷新会话列表失败：${String(error)}`;
+    }
+    setToast(message);
+    return atDestination;
   };
 
   const duplicateSession = async (session: SavedSession) => {
@@ -2154,7 +2151,6 @@ function App() {
           onDuplicate={duplicateSession}
           onToggleFavorite={toggleFavorite}
           onDeleteSession={deleteSession}
-          onMoveSession={moveSessionToGroup}
           onMoveSessions={moveSessionsToGroup}
           onSetFavorite={setSessionsFavorite}
           onDeleteSessions={deleteSessions}
