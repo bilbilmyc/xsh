@@ -9,11 +9,13 @@ import type { RemoteEntry } from "../types";
 
 const canUpload = (entry: RemoteEntry) => entry.fileType === "file" || entry.fileType === "directory";
 
-export function LocalDirectoryPane({ path, disabled, onNavigate, onUpload }: {
+export function LocalDirectoryPane({ path, disabled, onNavigate, onUpload, downloadDirectory, onChooseDownloadDirectory }: {
   path: string;
   disabled: boolean;
   onNavigate: (path: string) => void;
   onUpload: (paths: string[]) => void;
+  downloadDirectory?: string;
+  onChooseDownloadDirectory?: () => void;
 }) {
   const [entries, setEntries] = useState<RemoteEntry[]>([]);
   const [query, setQuery] = useState("");
@@ -33,10 +35,21 @@ export function LocalDirectoryPane({ path, disabled, onNavigate, onUpload }: {
   }, [path, refresh]);
   const visible = useMemo(() => browseRemoteEntries(entries, query, true, { field: "name", descending: false }), [entries, query]);
   return <section className="sftp-local-pane" aria-label="本地文件">
-    <header><strong>本地文件</strong><button className="icon-button" aria-label="本地上级目录" disabled={!path || loading || localParentDirectory(path) === path} onClick={() => onNavigate(localParentDirectory(path))}><ArrowUp size={13} /></button><button className="icon-button" aria-label="刷新本地目录" disabled={!path || loading} onClick={() => setRefresh((value) => value + 1)}><RefreshCw size={13} /></button></header>
-    <p className="sftp-local-path" title={path}>{path || "请先选择本地目录"}</p>
-    <label className="sftp-search"><Search size={13} /><input ref={searchInput} aria-label="搜索本地目录" value={query} placeholder="搜索本地目录…" onChange={(event) => { setQuery(event.target.value); setSelected(new Set()); }}
-      onKeyDown={(event) => handleFileFilterKey(event, () => { setQuery(""); setSelected(new Set()); }, listContainer.current)} /></label>
+    <header className="sftp-pane-title"><strong>本地文件</strong><span className="sftp-pane-title-actions"><button className="icon-button" aria-label="本地上级目录" disabled={!path || loading || localParentDirectory(path) === path} onClick={() => onNavigate(localParentDirectory(path))}><ArrowUp size={13} /></button><button className="icon-button" aria-label="刷新本地目录" disabled={!path || loading} onClick={() => setRefresh((value) => value + 1)}><RefreshCw size={13} /></button></span></header>
+    <div className="sftp-pane-locbar">
+      {onChooseDownloadDirectory && (
+        <div className="sftp-locbar-dest">
+          <span className="sftp-locbar-label">本地目录</span>
+          <strong title={downloadDirectory || path}>{downloadDirectory || path || "请先选择本地目录"}</strong>
+          <button type="button" onClick={() => onChooseDownloadDirectory()}>选择…</button>
+        </div>
+      )}
+    </div>
+    <div className="sftp-pane-searchrow">
+      <label className="sftp-search sftp-pane-search"><Search size={13} /><input ref={searchInput} aria-label="搜索本地目录" value={query} placeholder="搜索本地目录…" onChange={(event) => { setQuery(event.target.value); setSelected(new Set()); }}
+        onKeyDown={(event) => handleFileFilterKey(event, () => { setQuery(""); setSelected(new Set()); }, listContainer.current)} /></label>
+    </div>
+    <div className="sftp-column-head sftp-local-column-head"><span className="sftp-local-colhead-spacer" /><span className="sftp-local-colhead-name">名称</span><span className="sftp-local-colhead-size">大小</span></div>
     <div className="sftp-local-list" ref={listContainer}>
       {loading && <p className="panel-message">正在读取本地文件…</p>}
       {error && <p className="form-error" role="alert">{error}</p>}

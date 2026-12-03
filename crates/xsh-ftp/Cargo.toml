@@ -1,0 +1,15 @@
+[package]
+name = "xsh-ftp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+suppaftp = { version = "13.1.0", features = ["tokio"] }
+thiserror.workspace = true
+tokio.workspace = true
+xsh-domain = { path = "../xsh-domain" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

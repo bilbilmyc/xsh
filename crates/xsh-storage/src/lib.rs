@@ -143,7 +143,7 @@ impl SessionRepository {
                  SELECT id, group_id, name, host, port, username, proxy_jump, proxy_jump_username,
                  proxy_jump_authentication_json, authentication_json, terminal_json, initial_directory, startup_command,
                  keepalive_seconds, auto_reconnect,
-                 environment, color, notes, favorite, created_at, updated_at, forward_profiles_json, remote_desktop_json, kind, wsl_json
+                 environment, color, notes, favorite, created_at, updated_at, forward_profiles_json, remote_desktop_json, kind, wsl_json, ftp_json
                  FROM sessions
                  WHERE group_id IN (SELECT id FROM descendants)
                  ORDER BY favorite DESC, name COLLATE NOCASE ASC",
@@ -198,8 +198,8 @@ impl SessionRepository {
             "SELECT id, group_id, name, host, port, username, proxy_jump, proxy_jump_username,
              proxy_jump_authentication_json, authentication_json, terminal_json, initial_directory, startup_command,
              keepalive_seconds, auto_reconnect,
-             environment, color, notes, favorite, created_at, updated_at, forward_profiles_json, remote_desktop_json, kind, wsl_json
-             FROM sessions ORDER BY favorite DESC, name COLLATE NOCASE ASC",
+            environment, color, notes, favorite, created_at, updated_at, forward_profiles_json, remote_desktop_json, kind, wsl_json, ftp_json
+            FROM sessions ORDER BY favorite DESC, name COLLATE NOCASE ASC",
         )?;
         let raw = statement
             .query_map([], map_session_row)?
@@ -223,7 +223,7 @@ impl SessionRepository {
                 "SELECT id, group_id, name, host, port, username, proxy_jump, proxy_jump_username,
                  proxy_jump_authentication_json, authentication_json, terminal_json, initial_directory, startup_command,
                  keepalive_seconds, auto_reconnect,
-                 environment, color, notes, favorite, created_at, updated_at, forward_profiles_json, remote_desktop_json, kind, wsl_json
+                 environment, color, notes, favorite, created_at, updated_at, forward_profiles_json, remote_desktop_json, kind, wsl_json, ftp_json
                  FROM sessions WHERE id = ?1",
                 params![id.to_string()],
                 map_session_row,
@@ -250,6 +250,7 @@ impl SessionRepository {
             forward_profiles: draft.forward_profiles,
             remote_desktop: draft.remote_desktop,
             wsl: draft.wsl,
+            ftp: draft.ftp,
             kind: draft.kind,
             initial_directory: draft.initial_directory,
             startup_command: draft.startup_command,
@@ -264,6 +265,7 @@ impl SessionRepository {
             updated_at: now,
         };
         normalize_wsl_session(&mut session)?;
+        normalize_file_session(&mut session)?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
         insert_session(&transaction, &session)?;
@@ -291,6 +293,7 @@ impl SessionRepository {
             forward_profiles: draft.forward_profiles,
             remote_desktop: draft.remote_desktop,
             wsl: draft.wsl,
+            ftp: draft.ftp,
             kind: draft.kind,
             initial_directory: draft.initial_directory,
             startup_command: draft.startup_command,
@@ -305,6 +308,7 @@ impl SessionRepository {
             updated_at: Utc::now(),
         };
         normalize_wsl_session(&mut session)?;
+        normalize_file_session(&mut session)?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
         let changed = transaction.execute(
@@ -313,7 +317,7 @@ impl SessionRepository {
              proxy_jump_authentication_json = ?9, authentication_json = ?10, terminal_json = ?11,
              initial_directory = ?12, startup_command = ?13, keepalive_seconds = ?14, auto_reconnect = ?15,
              environment = ?16, color = ?17, notes = ?18, favorite = ?19,
-             updated_at = ?20, forward_profiles_json = ?21, remote_desktop_json = ?22, kind = ?23, wsl_json = ?24 WHERE id = ?1",
+             updated_at = ?20, forward_profiles_json = ?21, remote_desktop_json = ?22, kind = ?23, wsl_json = ?24, ftp_json = ?25 WHERE id = ?1",
             session_params(&session)?,
         )?;
         if changed == 0 {
@@ -466,6 +470,7 @@ impl SessionRepository {
         }
         for mut session in bundle.sessions {
             normalize_wsl_session(&mut session)?;
+            normalize_file_session(&mut session)?;
             let new_id = Uuid::new_v4();
             if sessions.insert(session.id, new_id).is_some() {
                 return Err(StorageError::InvalidImport(
@@ -632,6 +637,10 @@ fn map_session_row(row: &Row<'_>) -> rusqlite::Result<SavedSession> {
             .get::<_, Option<String>>(24)?
             .map(|s| serde_json::from_str(&s).map_err(to_sql_error))
             .transpose()?,
+        ftp: row
+            .get::<_, Option<String>>(25)?
+            .map(|s| serde_json::from_str(&s).map_err(to_sql_error))
+            .transpose()?,
         kind: row
             .get::<_, Option<String>>(23)?
             .map(|value| parse_session_kind(&value))
@@ -646,6 +655,8 @@ fn parse_session_kind(raw: &str) -> SessionKind {
     match raw.trim().trim_matches('"') {
         "remoteDesktop" => SessionKind::RemoteDesktop,
         "wsl" => SessionKind::Wsl,
+        "sftp" => SessionKind::Sftp,
+        "ftp" => SessionKind::Ftp,
         _ => SessionKind::Ssh,
     }
 }
@@ -688,14 +699,53 @@ fn normalize_wsl_session(session: &mut SavedSession) -> Result<()> {
     Ok(())
 }
 
+/// FTP / standalone SFTP sessions constrain authentication and clear SSH-only
+/// fields; file sessions never open a terminal, port forward, or ProxyJump.
+fn normalize_file_session(session: &mut SavedSession) -> Result<()> {
+    let kind = session.kind;
+    if !matches!(kind, SessionKind::Ftp | SessionKind::Sftp) {
+        session.ftp = None;
+        return Ok(());
+    }
+    let anonymous = session
+        .ftp
+        .as_ref()
+        .map(|profile| profile.anonymous)
+        .unwrap_or(false);
+    if anonymous {
+        session.authentication = AuthenticationMethod::Password {
+            credential_ref: None,
+        };
+    } else if !matches!(
+        session.authentication,
+        AuthenticationMethod::Password { .. }
+    ) {
+        return Err(StorageError::InvalidSession(
+            "FTP/SFTP 文件会话仅支持密码认证（或匿名 FTP）".into(),
+        ));
+    }
+    if kind == SessionKind::Ftp && session.port == 0 {
+        session.port = 21;
+    }
+    session.proxy_jump = None;
+    session.proxy_jump_username = None;
+    session.proxy_jump_authentication = None;
+    session.forward_profiles.clear();
+    session.remote_desktop = None;
+    session.startup_command = None;
+    session.terminal.tmux_session = None;
+    session.keepalive_seconds = 0;
+    Ok(())
+}
+
 fn insert_session(connection: &Connection, session: &SavedSession) -> Result<()> {
     connection.execute(
         "INSERT INTO sessions
          (id, group_id, name, host, port, username, proxy_jump, proxy_jump_username,
          proxy_jump_authentication_json, authentication_json, terminal_json, initial_directory, startup_command,
           keepalive_seconds, auto_reconnect, environment, color, notes, favorite, created_at, updated_at,
-          forward_profiles_json, remote_desktop_json, kind, wsl_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+          forward_profiles_json, remote_desktop_json, kind, wsl_json, ftp_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
         params![
             session.id.to_string(),
             session.group_id.map(|id| id.to_string()),
@@ -730,12 +780,13 @@ fn insert_session(connection: &Connection, session: &SavedSession) -> Result<()>
                 .transpose()?,
             serde_json::to_string(&session.kind)?,
             session.wsl.as_ref().map(serde_json::to_string).transpose()?,
+            session.ftp.as_ref().map(serde_json::to_string).transpose()?,
         ],
     )?;
     Ok(())
 }
 
-fn session_params(session: &SavedSession) -> Result<[rusqlite::types::Value; 24]> {
+fn session_params(session: &SavedSession) -> Result<[rusqlite::types::Value; 25]> {
     use rusqlite::types::Value;
     Ok([
         Value::Text(session.id.to_string()),
@@ -809,6 +860,13 @@ fn session_params(session: &SavedSession) -> Result<[rusqlite::types::Value; 24]
                 .map(serde_json::to_string)
                 .transpose()?,
         ),
+        Value::from(
+            session
+                .ftp
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+        ),
     ])
 }
 
@@ -847,6 +905,7 @@ fn ensure_session_columns(connection: &Connection) -> Result<()> {
             "kind",
             "ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'ssh'",
         ),
+        ("ftp_json", "ALTER TABLE sessions ADD COLUMN ftp_json TEXT"),
     ] {
         if !columns.iter().any(|column| column == name) {
             connection.execute(definition, [])?;
@@ -963,6 +1022,7 @@ mod tests {
             forward_profiles: Vec::new(),
             remote_desktop: None,
             wsl: None,
+            ftp: None,
             initial_directory: Some("/srv/app".into()),
             startup_command: Some("uname -a".into()),
             keepalive_seconds: 30,

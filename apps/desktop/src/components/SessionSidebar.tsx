@@ -7,6 +7,7 @@ import {
   Folder,
   FolderPlus,
   FileInput,
+  FolderOpen,
   ListChecks,
   Keyboard,
   Monitor,
@@ -624,7 +625,11 @@ export function SessionSidebar({
         </span>
       )}
       <span className="host-symbol" data-protocol={session.kind} style={{ color: session.color || undefined }} aria-hidden="true">
-        {session.kind === "remoteDesktop" ? <Monitor size={16} /> : <SquareTerminal size={16} />}
+        {session.kind === "remoteDesktop"
+          ? <Monitor size={16} />
+          : session.kind === "sftp" || session.kind === "ftp"
+            ? <FolderOpen size={16} />
+            : <SquareTerminal size={16} />}
         {activityState !== "idle" && <span className={`session-status-dot ${activityState}`} title={SESSION_ACTIVITY_LABELS[activityState]} />}
       </span>
       <span className="session-row-copy">

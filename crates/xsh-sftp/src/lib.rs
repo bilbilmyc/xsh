@@ -112,7 +112,7 @@ struct DownloadResumeMetadata {
     version: u8,
     remote_path: String,
     total_bytes: u64,
-    modified_at_unix: Option<u32>,
+    modified_at_unix: Option<u64>,
     #[serde(default)]
     source_identity: String,
 }
@@ -122,7 +122,7 @@ struct DownloadFileRequest<'a> {
     local_path: &'a Path,
     overwrite: bool,
     total_bytes: u64,
-    modified_at_unix: Option<u32>,
+    modified_at_unix: Option<u64>,
     source_identity: &'a str,
 }
 
@@ -1041,7 +1041,7 @@ struct ManagedTransferParams {
     total_bytes: u64,
     scheduler_host_key: String,
     destination_lease: TransferDestinationLease,
-    session: Arc<SftpSession>,
+    backend: ConnectionBackend,
     overwrite: bool,
     retry_of: Option<TransferId>,
     retry_count: u32,
@@ -1336,6 +1336,12 @@ impl TransferProgressReporter {
 
     fn report(&mut self, transferred_bytes: u64) {
         let now = Instant::now();
+        // Speed must be sampled over the SAME window that throttles event
+        // delivery. Resetting the sample point on every (unthrottled) report
+        // made `elapsed` tiny — a few ms between progress callbacks — so the
+        // per-window byte delta was divided by a near-zero interval and the
+        // displayed rate was wildly inflated (e.g. 42 MB/s on a 1 MB/s link).
+        // Anchor the sample to the last *sent* event, not the last callback.
         let elapsed = now.duration_since(self.last_speed_sample);
         let speed_bytes_per_second = if elapsed.is_zero() {
             None
@@ -1343,8 +1349,6 @@ impl TransferProgressReporter {
             let bytes = transferred_bytes.saturating_sub(self.last_speed_bytes);
             Some((bytes as f64 / elapsed.as_secs_f64()) as u64)
         };
-        self.last_speed_sample = now;
-        self.last_speed_bytes = transferred_bytes;
         // Building the event clones three path strings; on a fast transfer
         // this method runs thousands of times per second, so the throttle
         // window must be checked before the event exists. Between sends, only
@@ -1361,12 +1365,13 @@ impl TransferProgressReporter {
                     | TransferStatus::Cancelling
                     | TransferStatus::Cancelled => {
                         current.transferred_bytes = transferred_bytes;
-                        current.speed_bytes_per_second = match current.status {
-                            TransferStatus::Queued | TransferStatus::Running => {
-                                speed_bytes_per_second
-                            }
-                            _ => Some(0),
-                        };
+                        // Keep the previously reported rate while throttled;
+                        // refreshing it here would again use the tiny gap
+                        // between raw progress callbacks, not the emit window.
+                        if !matches!(current.status, TransferStatus::Queued | TransferStatus::Running)
+                        {
+                            current.speed_bytes_per_second = Some(0);
+                        }
                     }
                     TransferStatus::Completed | TransferStatus::Failed => {}
                 }
@@ -1374,6 +1379,11 @@ impl TransferProgressReporter {
             return;
         }
         self.last_sent_at = Some(now);
+        // Only advance the speed anchor when an event is actually emitted, so
+        // the next delta covers a full throttle window rather than the gap
+        // between two raw progress callbacks.
+        self.last_speed_sample = now;
+        self.last_speed_bytes = transferred_bytes;
         let event = {
             let Ok(mut current) = self.snapshot.lock() else {
                 return;
@@ -1472,10 +1482,16 @@ async fn sftp_connect_error(
 
 struct ActiveSftpConnection {
     session_id: Option<Uuid>,
-    sftp: Arc<SftpSession>,
+    backend: ConnectionBackend,
     download_source_identity: String,
     scheduler_host_key: String,
     _transport: SftpTransport,
+}
+
+#[derive(Clone)]
+enum ConnectionBackend {
+    Ssh { sftp: Arc<SftpSession> },
+    Ftp { ftp: Arc<tokio::sync::Mutex<xsh_ftp::FtpClient>> },
 }
 
 enum SftpTransport {
@@ -1486,6 +1502,7 @@ enum SftpTransport {
     Shared {
         _connection: Arc<xsh_ssh::AuthenticatedTransport>,
     },
+    Ftp,
 }
 
 #[derive(Default)]
@@ -1688,10 +1705,52 @@ impl SftpManager {
             connection_id,
             ActiveSftpConnection {
                 session_id,
-                sftp: Arc::new(sftp),
+                backend: ConnectionBackend::Ssh {
+                    sftp: Arc::new(sftp),
+                },
                 download_source_identity,
                 scheduler_host_key,
                 _transport: transport,
+            },
+        );
+        Ok(SftpConnectResult { connection_id })
+    }
+
+    /// Connect a plain FTP session (no SSH, no TLS). Used for `kind == Ftp`
+    /// sessions. Returns the same connection handle shape so the existing
+    /// file panel commands work unchanged.
+    pub async fn connect_ftp(
+        &self,
+        session_id: Option<Uuid>,
+        host: &str,
+        port: u16,
+        username: &str,
+        password: Option<String>,
+        anonymous: bool,
+    ) -> Result<SftpConnectResult, SftpManagerError> {
+        let ftp = xsh_ftp::FtpClient::connect(xsh_ftp::FtpConnectOptions {
+            host: host.to_owned(),
+            port,
+            username: username.to_owned(),
+            password,
+            anonymous,
+            timeout: Duration::from_secs(15),
+        })
+        .await
+        .map_err(|error| SftpManagerError::Operation(anyhow::anyhow!(error)))?;
+        let endpoint_key = ftp.endpoint_key().to_owned();
+        let source_identity = format!("{host}:{port}:ftp");
+        let connection_id = Uuid::new_v4();
+        self.inner.connections.lock().await.insert(
+            connection_id,
+            ActiveSftpConnection {
+                session_id,
+                backend: ConnectionBackend::Ftp {
+                    ftp: Arc::new(tokio::sync::Mutex::new(ftp)),
+                },
+                download_source_identity: source_identity,
+                scheduler_host_key: endpoint_key,
+                _transport: SftpTransport::Ftp,
             },
         );
         Ok(SftpConnectResult { connection_id })
@@ -1909,11 +1968,18 @@ impl SftpManager {
             .await
             .remove(&connection_id)
             .ok_or(SftpManagerError::ConnectionNotFound(connection_id))?;
-        connection
-            .sftp
-            .close()
-            .await
-            .context("failed to close SFTP session")?;
+        match &connection.backend {
+            ConnectionBackend::Ssh { sftp } => {
+                sftp.close()
+                    .await
+                    .context("failed to close SFTP session")?;
+            }
+            ConnectionBackend::Ftp { .. } => {
+                // Drop the client; the inner `quit()` runs on Drop via our
+                // wrapper (xsh_ftp::FtpClient::quit consumes self but we
+                // cannot easily await here, so we just drop the Arc).
+            }
+        }
         Ok(())
     }
 
@@ -1949,12 +2015,20 @@ impl SftpManager {
         connection_id: ConnectionId,
         path: String,
     ) -> Result<String, SftpManagerError> {
-        self.session(connection_id)
-            .await?
-            .canonicalize(path)
-            .await
-            .context("failed to canonicalize remote path")
-            .map_err(Into::into)
+        let (backend, _, _) = self.transfer_connection(connection_id).await?;
+        match &backend {
+            ConnectionBackend::Ssh { sftp } => sftp
+                .canonicalize(path)
+                .await
+                .context("failed to canonicalize remote path")
+                .map_err(Into::into),
+            ConnectionBackend::Ftp { ftp } => ftp
+                .lock()
+                .await
+                .canonicalize(&path)
+                .await
+                .map_err(|error| SftpManagerError::Operation(anyhow::anyhow!(error))),
+        }
     }
 
     pub async fn list_directory(
@@ -1962,25 +2036,33 @@ impl SftpManager {
         connection_id: ConnectionId,
         path: String,
     ) -> Result<Vec<RemoteEntry>, SftpManagerError> {
-        let session = self.session(connection_id).await?;
-        let mut entries = session
-            .read_dir(path)
-            .await
-            .context("failed to read remote directory")?
-            .map(|entry| {
-                let metadata = entry.metadata();
-                RemoteEntry {
-                    name: entry.file_name(),
-                    path: entry.path(),
-                    file_type: map_file_type(entry.file_type()),
-                    size: metadata.len(),
-                    modified_at_unix: metadata.mtime.map(u64::from),
-                    permissions: metadata.permissions,
-                    owner: metadata.user,
-                    group: metadata.group,
-                }
-            })
-            .collect::<Vec<_>>();
+        let (backend, _, _) = self.transfer_connection(connection_id).await?;
+        let mut entries = match &backend {
+            ConnectionBackend::Ssh { sftp } => sftp
+                .read_dir(path)
+                .await
+                .context("failed to read remote directory")?
+                .map(|entry| {
+                    let metadata = entry.metadata();
+                    RemoteEntry {
+                        name: entry.file_name(),
+                        path: entry.path(),
+                        file_type: map_file_type(entry.file_type()),
+                        size: metadata.len(),
+                        modified_at_unix: metadata.mtime.map(u64::from),
+                        permissions: metadata.permissions,
+                        owner: metadata.user,
+                        group: metadata.group,
+                    }
+                })
+                .collect::<Vec<_>>(),
+            ConnectionBackend::Ftp { ftp } => ftp
+                .lock()
+                .await
+                .list_directory(&path)
+                .await
+                .map_err(|error| SftpManagerError::Operation(anyhow::anyhow!(error)))?,
+        };
         // `to_lowercase` inside the comparator would allocate per comparison;
         // the cached key keeps large directory refreshes allocation-light.
         entries
@@ -1993,28 +2075,38 @@ impl SftpManager {
         connection_id: ConnectionId,
         path: String,
     ) -> Result<RemoteEntry, SftpManagerError> {
-        let session = self.session(connection_id).await?;
-        let metadata = session
-            .metadata(path.clone())
-            .await
-            .context("failed to read remote metadata")?;
-        let name = path
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .filter(|value| !value.is_empty())
-            .unwrap_or(&path)
-            .to_owned();
-        Ok(RemoteEntry {
-            name,
-            path,
-            file_type: map_file_type(metadata.file_type()),
-            size: metadata.len(),
-            modified_at_unix: metadata.mtime.map(u64::from),
-            permissions: metadata.permissions,
-            owner: metadata.user,
-            group: metadata.group,
-        })
+        let (backend, _, _) = self.transfer_connection(connection_id).await?;
+        match &backend {
+            ConnectionBackend::Ssh { sftp } => {
+                let metadata = sftp
+                    .metadata(path.clone())
+                    .await
+                    .context("failed to read remote metadata")?;
+                let name = path
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(&path)
+                    .to_owned();
+                Ok(RemoteEntry {
+                    name,
+                    path,
+                    file_type: map_file_type(metadata.file_type()),
+                    size: metadata.len(),
+                    modified_at_unix: metadata.mtime.map(u64::from),
+                    permissions: metadata.permissions,
+                    owner: metadata.user,
+                    group: metadata.group,
+                })
+            }
+            ConnectionBackend::Ftp { ftp } => ftp
+                .lock()
+                .await
+                .stat(&path)
+                .await
+                .map_err(|error| SftpManagerError::Operation(anyhow::anyhow!(error))),
+        }
     }
 
     pub async fn create_directory(
@@ -2022,12 +2114,22 @@ impl SftpManager {
         connection_id: ConnectionId,
         path: String,
     ) -> Result<(), SftpManagerError> {
-        let (session, source_identity, _) = self.transfer_connection(connection_id).await?;
+        let (backend, source_identity, _) = self.transfer_connection(connection_id).await?;
         let _mutation_lease = self.reserve_remote_mutation(&source_identity, [&path], true)?;
-        session
-            .create_dir(path)
-            .await
-            .context("failed to create remote directory")?;
+        match &backend {
+            ConnectionBackend::Ssh { sftp } => {
+                sftp.create_dir(path)
+                    .await
+                    .context("failed to create remote directory")?;
+            }
+            ConnectionBackend::Ftp { ftp } => {
+                ftp.lock()
+                    .await
+                    .create_directory(&path)
+                    .await
+                    .map_err(|error| SftpManagerError::Operation(anyhow::anyhow!(error)))?;
+            }
+        }
         Ok(())
     }
 
@@ -2037,13 +2139,23 @@ impl SftpManager {
         old_path: String,
         new_path: String,
     ) -> Result<(), SftpManagerError> {
-        let (session, source_identity, _) = self.transfer_connection(connection_id).await?;
+        let (backend, source_identity, _) = self.transfer_connection(connection_id).await?;
         let _mutation_lease =
             self.reserve_remote_mutation(&source_identity, [&old_path, &new_path], true)?;
-        session
-            .rename(old_path, new_path)
-            .await
-            .context("failed to rename remote path")?;
+        match &backend {
+            ConnectionBackend::Ssh { sftp } => {
+                sftp.rename(old_path, new_path)
+                    .await
+                    .context("failed to rename remote path")?;
+            }
+            ConnectionBackend::Ftp { ftp } => {
+                ftp.lock()
+                    .await
+                    .rename(&old_path, &new_path)
+                    .await
+                    .map_err(|error| SftpManagerError::Operation(anyhow::anyhow!(error)))?;
+            }
+        }
         Ok(())
     }
 
@@ -2053,19 +2165,35 @@ impl SftpManager {
         path: String,
         is_directory: bool,
     ) -> Result<(), SftpManagerError> {
-        let (session, source_identity, _) = self.transfer_connection(connection_id).await?;
+        let (backend, source_identity, _) = self.transfer_connection(connection_id).await?;
         let _mutation_lease =
             self.reserve_remote_mutation(&source_identity, [&path], is_directory)?;
-        if is_directory {
-            session
-                .remove_dir(path)
-                .await
-                .context("failed to delete remote directory")?;
-        } else {
-            session
-                .remove_file(path)
-                .await
-                .context("failed to delete remote file")?;
+        match &backend {
+            ConnectionBackend::Ssh { sftp } => {
+                if is_directory {
+                    sftp.remove_dir(path)
+                        .await
+                        .context("failed to delete remote directory")?;
+                } else {
+                    sftp.remove_file(path)
+                        .await
+                        .context("failed to delete remote file")?;
+                }
+            }
+            ConnectionBackend::Ftp { ftp } => {
+                let mut client = ftp.lock().await;
+                if is_directory {
+                    client
+                        .remove_directory_recursive(&path)
+                        .await
+                        .map_err(|error| SftpManagerError::Operation(anyhow::anyhow!(error)))?;
+                } else {
+                    client
+                        .remove_file(&path)
+                        .await
+                        .map_err(|error| SftpManagerError::Operation(anyhow::anyhow!(error)))?;
+                }
+            }
         }
         Ok(())
     }
@@ -2110,7 +2238,7 @@ impl SftpManager {
         overwrite: bool,
         lineage: TransferLineage,
     ) -> Result<TransferSubscription, SftpManagerError> {
-        let (session, source_identity, scheduler_host_key) =
+        let (backend, source_identity, scheduler_host_key) =
             self.transfer_connection(connection_id).await?;
         let local_metadata = tokio::fs::metadata(&local_path)
             .await
@@ -2135,19 +2263,19 @@ impl SftpManager {
                 total_bytes: local_metadata.len(),
                 scheduler_host_key,
                 destination_lease,
-                session,
+                backend,
                 overwrite,
                 retry_of: lineage.retry_of,
                 retry_count: lineage.retry_count,
                 batch_id: lineage.batch_id,
             },
-            move |session, control, run_gate, progress_sink| async move {
+            move |backend, control, run_gate, progress_sink| async move {
                 let mut control = control;
                 let mut run_gate = run_gate;
                 let mut progress_sink = progress_sink;
                 let result = upload_file(
                     UploadFileRequest {
-                        session: &session,
+                        backend: &backend,
                         local_path: &local_path,
                         remote_path: &remote_path,
                         overwrite,
@@ -2204,14 +2332,28 @@ impl SftpManager {
         overwrite: bool,
         lineage: TransferLineage,
     ) -> Result<TransferSubscription, SftpManagerError> {
-        let (session, source_identity, scheduler_host_key) =
+        let (backend, source_identity, scheduler_host_key) =
             self.transfer_connection(connection_id).await?;
-        let remote_metadata = session
-            .metadata(remote_path.clone())
-            .await
-            .context("failed to read remote file metadata")?;
-        let total_bytes = remote_metadata.len();
-        let modified_at_unix = remote_metadata.mtime;
+        let (total_bytes, modified_at_unix) = match &backend {
+            ConnectionBackend::Ssh { sftp } => {
+                let remote_metadata = sftp
+                    .metadata(remote_path.clone())
+                    .await
+                    .context("failed to read remote file metadata")?;
+                (
+                    remote_metadata.len(),
+                    remote_metadata.mtime.map(u64::from),
+                )
+            }
+            ConnectionBackend::Ftp { ftp } => {
+                let mut client = ftp.lock().await;
+                let size = client
+                    .file_size(&remote_path)
+                    .await
+                    .map_err(|error| SftpManagerError::Operation(anyhow::anyhow!(error)))?;
+                (size, None)
+            }
+        };
         let destination_lease =
             self.reserve_destination(TransferDestination::local(&local_path))?;
         self.submit_managed_transfer(
@@ -2223,19 +2365,19 @@ impl SftpManager {
                 total_bytes,
                 scheduler_host_key,
                 destination_lease,
-                session,
+                backend,
                 overwrite,
                 retry_of: lineage.retry_of,
                 retry_count: lineage.retry_count,
                 batch_id: lineage.batch_id,
             },
-            move |session, control, run_gate, progress_sink| async move {
-                let session = &session;
+            move |backend, control, run_gate, progress_sink| async move {
+                let backend = &backend;
                 let mut control = control;
                 let mut run_gate = run_gate;
                 let mut progress_sink = progress_sink;
                 let result = download_file(
-                    session,
+                    backend,
                     DownloadFileRequest {
                         remote_path: &remote_path,
                         local_path: &local_path,
@@ -2367,7 +2509,7 @@ impl SftpManager {
     ) -> Result<TransferSubscription, SftpManagerError>
     where
         F: FnOnce(
-                Arc<SftpSession>,
+                ConnectionBackend,
                 watch::Receiver<TransferControl>,
                 TransferRunGate,
                 TransferProgressSink,
@@ -2385,7 +2527,7 @@ impl SftpManager {
             total_bytes,
             scheduler_host_key,
             destination_lease,
-            session,
+            backend,
             overwrite,
             retry_of,
             retry_count,
@@ -2461,7 +2603,7 @@ impl SftpManager {
             let (result, progress_sink) = match run_gate.wait_until_running(&mut control_rx).await {
                 Err(error) => (Err(error), progress_sink),
                 Ok(Some(status)) => (Ok(status), progress_sink),
-                Ok(None) => run(session, control_rx, run_gate, progress_sink).await,
+                Ok(None) => run(backend, control_rx, run_gate, progress_sink).await,
             };
             let terminal_event =
                 terminal_transfer_event(context, progress_sink.latest_transferred(), result);
@@ -2485,23 +2627,10 @@ impl SftpManager {
         })
     }
 
-    async fn session(
-        &self,
-        connection_id: ConnectionId,
-    ) -> Result<Arc<SftpSession>, SftpManagerError> {
-        self.inner
-            .connections
-            .lock()
-            .await
-            .get(&connection_id)
-            .map(|connection| Arc::clone(&connection.sftp))
-            .ok_or(SftpManagerError::ConnectionNotFound(connection_id))
-    }
-
     async fn transfer_connection(
         &self,
         connection_id: ConnectionId,
-    ) -> Result<(Arc<SftpSession>, String, String), SftpManagerError> {
+    ) -> Result<(ConnectionBackend, String, String), SftpManagerError> {
         self.inner
             .connections
             .lock()
@@ -2509,7 +2638,16 @@ impl SftpManager {
             .get(&connection_id)
             .map(|connection| {
                 (
-                    Arc::clone(&connection.sftp),
+                    // Clone enum by re-borrowing (ConnectionBackend is cheap
+                    // to clone: both variants wrap Arc).
+                    match &connection.backend {
+                        ConnectionBackend::Ssh { sftp } => ConnectionBackend::Ssh {
+                            sftp: Arc::clone(sftp),
+                        },
+                        ConnectionBackend::Ftp { ftp } => ConnectionBackend::Ftp {
+                            ftp: Arc::clone(ftp),
+                        },
+                    },
                     connection.download_source_identity.clone(),
                     connection.scheduler_host_key.clone(),
                 )
@@ -2708,7 +2846,7 @@ async fn read_remote_exact_with_bandwidth<R: AsyncRead + Unpin>(
 }
 
 struct UploadFileRequest<'a> {
-    session: &'a SftpSession,
+    backend: &'a ConnectionBackend,
     local_path: &'a Path,
     remote_path: &'a str,
     overwrite: bool,
@@ -2719,14 +2857,31 @@ async fn upload_file(
     request: UploadFileRequest<'_>,
     control: &mut watch::Receiver<TransferControl>,
     run_gate: &mut TransferRunGate,
+    progress: impl FnMut(u64),
+) -> anyhow::Result<TransferStatus> {
+    match request.backend {
+        ConnectionBackend::Ssh { sftp } => {
+            upload_file_sftp(sftp, request, control, run_gate, progress).await
+        }
+        ConnectionBackend::Ftp { ftp } => {
+            upload_file_ftp(ftp, request, control, run_gate, progress).await
+        }
+    }
+}
+
+async fn upload_file_sftp(
+    session: &Arc<SftpSession>,
+    request: UploadFileRequest<'_>,
+    control: &mut watch::Receiver<TransferControl>,
+    run_gate: &mut TransferRunGate,
     mut progress: impl FnMut(u64),
 ) -> anyhow::Result<TransferStatus> {
     let UploadFileRequest {
-        session,
         local_path,
         remote_path,
         overwrite,
         expected_metadata,
+        ..
     } = request;
     let upload_source_token = serde_json::to_string(expected_metadata)
         .context("failed to encode the SFTP upload source token")?;
@@ -2870,6 +3025,179 @@ async fn upload_file(
         &upload_source_token,
     )
     .await?;
+    Ok(TransferStatus::Completed)
+}
+
+/// FTP upload: stream via STOR (truncate/create). Resume uses APPE after a
+/// SIZE probe when the partial file size is non-zero; FTP lacks atomic
+/// rename, so a failed upload leaves the partial file for the next attempt
+/// (same on-the-wire shape as the SFTP `.xsh-part` scheme).
+async fn upload_file_ftp(
+    ftp: &Arc<Mutex<xsh_ftp::FtpClient>>,
+    request: UploadFileRequest<'_>,
+    control: &mut watch::Receiver<TransferControl>,
+    run_gate: &mut TransferRunGate,
+    mut progress: impl FnMut(u64),
+) -> anyhow::Result<TransferStatus> {
+    let UploadFileRequest {
+        local_path,
+        remote_path,
+        expected_metadata,
+        ..
+    } = request;
+
+    let local_metadata = tokio::fs::metadata(local_path).await?;
+    let actual_metadata = make_upload_resume_metadata(local_path, remote_path, &local_metadata);
+    if &actual_metadata != expected_metadata {
+        bail!("local source changed before upload started");
+    }
+
+    let temporary_path = upload_temporary_path(remote_path);
+    let mut transferred = 0u64;
+    let partial_size = {
+        let mut client = ftp.lock().await;
+        match client.file_size(&temporary_path).await {
+            Ok(size) if size > 0 && size < expected_metadata.total_bytes => size,
+            _ => 0,
+        }
+    };
+
+    let mut local = tokio::fs::File::open(local_path).await?;
+    if partial_size > 0 {
+        // Verify the first bytes match before resuming (best effort).
+        let mut client = ftp.lock().await;
+        let mut remote_head = client
+            .open_read(&temporary_path)
+            .await
+            .map_err(|error| anyhow::anyhow!(error))?;
+        let mut head_buf = vec![0u8; partial_size.min(RESUME_VERIFICATION_BLOCK_BYTES) as usize];
+        use tokio::io::AsyncReadExt;
+        let head_read = remote_head.read(&mut head_buf).await?;
+        drop(remote_head);
+        let mut local_head = vec![0u8; head_read];
+        use tokio::io::AsyncSeekExt;
+        local.seek(SeekFrom::Start(0)).await?;
+        local.read_exact(&mut local_head).await?;
+        if head_read == 0 || local_head != head_buf[..head_read] {
+            // Mismatch: truncate and restart.
+            let mut client = ftp.lock().await;
+            let _ = client.remove_file(&temporary_path).await;
+        } else {
+            transferred = partial_size;
+            local.seek(SeekFrom::Start(transferred)).await?;
+        }
+    }
+
+    progress(transferred);
+
+    // Open a single STOR (or APPE for resume) stream and write all chunks
+    // through it. FTP data connections are expensive to set up; opening one
+    // per 256 KiB chunk both wastes round-trips and triggers servers that
+    // rate-limit or reject frequent APPE commands (e.g. proftpd with
+    // "AllowStoreRestart off").
+    let mut buffer = vec![0_u8; 256 * 1024];
+    let mut client = ftp.lock().await;
+    let mut writer: Box<dyn xsh_ftp::FtpWriteStream> = if transferred == 0 {
+        client
+            .open_write(&temporary_path)
+            .await
+            .map_err(|error| anyhow::anyhow!(error))?
+    } else {
+        // Resume path: try APPE first. Some servers (proftpd with
+        // AllowStoreRestart=off) reject APPE; fall back to truncating STOR
+        // and re-uploading from scratch in that case.
+        match client.open_append(&temporary_path).await {
+            Ok(w) => w,
+            Err(_) => {
+                let mut client = ftp.lock().await;
+                let _ = client.remove_file(&temporary_path).await;
+                transferred = 0;
+                local.seek(SeekFrom::Start(0)).await?;
+                client
+                    .open_write(&temporary_path)
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error))?
+            }
+        }
+    };
+    drop(client);
+    loop {
+        if let Some(status) = run_gate.wait_until_running(control).await? {
+            writer.shutdown().await.ok();
+            return Ok(status);
+        }
+        let Some(chunk_size) =
+            remaining_transfer_chunk_size(expected_metadata.total_bytes, transferred, buffer.len())
+        else {
+            break;
+        };
+        let permit = match wait_for_transfer_bandwidth(
+            run_gate,
+            control,
+            BandwidthDirection::Upload,
+            chunk_size,
+        )
+        .await?
+        {
+            TransferBandwidthWaitOutcome::Ready(permit) => permit,
+            TransferBandwidthWaitOutcome::Finished(status) => {
+                writer.shutdown().await.ok();
+                return Ok(status);
+            }
+        };
+        let read = local.read(&mut buffer[..permit.bytes()]).await?;
+        if read == 0 {
+            permit.commit(0)?;
+            break;
+        }
+        permit.commit(read)?;
+        writer
+            .write_all(&buffer[..read])
+            .await
+            .context("FTP upload write failed")?;
+        transferred += read as u64;
+        progress(transferred);
+    }
+    // Shutdown the write side. We intentionally do NOT call finish() here:
+    // some servers (proftpd with certain configs) close the control
+    // connection without sending a 226 after STOR, which makes finish()
+    // block forever. Dropping the writer closes the data connection; the
+    // next command on the control connection absorbs the pending reply.
+    writer
+        .shutdown()
+        .await
+        .context("FTP upload shutdown failed")?;
+    drop(writer);
+
+    if transferred != expected_metadata.total_bytes {
+        bail!(
+            "local file changed during upload: expected {} bytes, read {transferred} bytes",
+            expected_metadata.total_bytes
+        );
+    }
+
+    let final_local_metadata = tokio::fs::metadata(local_path).await?;
+    let final_expected_metadata =
+        make_upload_resume_metadata(local_path, remote_path, &final_local_metadata);
+    if &final_expected_metadata != expected_metadata {
+        bail!("local source changed during upload");
+    }
+
+    // No atomic rename on most FTP servers for arbitrary overwrite; RNFR/RNTE
+    // works only when the destination does not exist on strict servers. We
+    // therefore best-effort rename the temporary file to the final path.
+    let mut client = ftp.lock().await;
+    if let Err(rename_error) = client.rename(&temporary_path, remote_path).await {
+        tracing::warn!(
+            %remote_path,
+            %rename_error,
+            "FTP rename after upload failed; leaving the temporary file in place"
+        );
+        // Surface the rename failure so the UI reports a failed transfer and
+        // the user can retry; the partial is still resumable.
+        bail!("FTP 上传后重命名失败：{rename_error}");
+    }
+    let _ = client.remove_file(&upload_metadata_path(remote_path)).await;
     Ok(TransferStatus::Completed)
 }
 
@@ -3501,7 +3829,7 @@ async fn run_download_reader(
 }
 
 async fn download_file(
-    session: &SftpSession,
+    backend: &ConnectionBackend,
     request: DownloadFileRequest<'_>,
     control: &mut watch::Receiver<TransferControl>,
     run_gate: &mut TransferRunGate,
@@ -3535,18 +3863,28 @@ async fn download_file(
     let resume_matches = if transferred == 0 {
         true
     } else {
-        match verify_download_resume_samples(
-            session,
-            request.remote_path,
-            &temporary_path,
-            transferred,
-            control,
-            run_gate,
-        )
-        .await?
-        {
-            ResumeVerificationOutcome::Matches(matches) => matches,
-            ResumeVerificationOutcome::Finished(status) => return Ok(status),
+        match backend {
+            ConnectionBackend::Ssh { sftp } => {
+                match verify_download_resume_samples(
+                    sftp,
+                    request.remote_path,
+                    &temporary_path,
+                    transferred,
+                    control,
+                    run_gate,
+                )
+                .await?
+                {
+                    ResumeVerificationOutcome::Matches(matches) => matches,
+                    ResumeVerificationOutcome::Finished(status) => return Ok(status),
+                }
+            }
+            ConnectionBackend::Ftp { .. } => {
+                // FTP lacks SEEK on the data stream; resume verifies by
+                // byte count only. Size mismatches already reset `transferred`
+                // above via `can_resume_download`.
+                true
+            }
         }
     };
     if !resume_matches {
@@ -3574,89 +3912,148 @@ async fn download_file(
         return Ok(TransferStatus::Completed);
     }
 
-    let pipeline = spawn_download_pipeline(
-        session,
-        request.remote_path,
-        transferred,
-        request.total_bytes,
-        run_gate.scheduler.clone(),
-        control.clone(),
-    )
-    .await?;
-    let DownloadPipeline {
-        receiver: mut chunk_rx,
-        recycle,
-        readers: mut live_readers,
-        _tasks,
-    } = pipeline;
-    let mut pending_chunks: HashMap<u64, DownloadChunk> = HashMap::new();
-    let mut next_write_offset = transferred;
-    let mut reader_failure: Option<anyhow::Error> = None;
-    while live_readers > 0 {
-        if let Some(status) = run_gate.wait_until_running(control).await? {
-            local.flush().await.ok();
-            local.shutdown().await.ok();
-            return Ok(status);
-        }
-        let message = tokio::select! {
-            changed = control.changed() => {
-                if changed.is_err() {
-                    bail!("transfer control channel closed");
+    match backend {
+        ConnectionBackend::Ssh { sftp } => {
+            let pipeline = spawn_download_pipeline(
+                sftp,
+                request.remote_path,
+                transferred,
+                request.total_bytes,
+                run_gate.scheduler.clone(),
+                control.clone(),
+            )
+            .await?;
+            let DownloadPipeline {
+                receiver: mut chunk_rx,
+                recycle,
+                readers: mut live_readers,
+                _tasks,
+            } = pipeline;
+            let mut pending_chunks: HashMap<u64, DownloadChunk> = HashMap::new();
+            let mut next_write_offset = transferred;
+            let mut reader_failure: Option<anyhow::Error> = None;
+            while live_readers > 0 {
+                if let Some(status) = run_gate.wait_until_running(control).await? {
+                    local.flush().await.ok();
+                    local.shutdown().await.ok();
+                    return Ok(status);
                 }
-                continue;
-            }
-            message = chunk_rx.recv() => match message {
-                Some(message) => message,
-                None => break,
-            },
-        };
-        match message {
-            DownloadReadMessage::Chunk { offset, chunk } => {
-                if offset < next_write_offset || pending_chunks.contains_key(&offset) {
-                    bail!("SFTP download returned an overlapping chunk at offset {offset}");
-                }
-                if offset != next_write_offset {
-                    pending_chunks.insert(offset, chunk);
-                    continue;
-                }
-                let mut chunk = chunk;
-                loop {
-                    local.write_all(&chunk.data).await?;
-                    next_write_offset += chunk.data.len() as u64;
-                    transferred += chunk.data.len() as u64;
-                    progress(transferred);
-                    recycle_download_buffer(&recycle, chunk.data);
-                    drop(chunk._buffer_permit);
-                    match pending_chunks.remove(&next_write_offset) {
-                        Some(buffered) => chunk = buffered,
+                let message = tokio::select! {
+                    changed = control.changed() => {
+                        if changed.is_err() {
+                            bail!("transfer control channel closed");
+                        }
+                        continue;
+                    }
+                    message = chunk_rx.recv() => match message {
+                        Some(message) => message,
                         None => break,
+                    },
+                };
+                match message {
+                    DownloadReadMessage::Chunk { offset, chunk } => {
+                        if offset < next_write_offset || pending_chunks.contains_key(&offset) {
+                            bail!("SFTP download returned an overlapping chunk at offset {offset}");
+                        }
+                        if offset != next_write_offset {
+                            pending_chunks.insert(offset, chunk);
+                            continue;
+                        }
+                        let mut chunk = chunk;
+                        loop {
+                            local.write_all(&chunk.data).await?;
+                            next_write_offset += chunk.data.len() as u64;
+                            transferred += chunk.data.len() as u64;
+                            progress(transferred);
+                            recycle_download_buffer(&recycle, chunk.data);
+                            drop(chunk._buffer_permit);
+                            match pending_chunks.remove(&next_write_offset) {
+                                Some(buffered) => chunk = buffered,
+                                None => break,
+                            }
+                        }
+                    }
+                    DownloadReadMessage::EndOfStream => {
+                        live_readers -= 1;
+                    }
+                    DownloadReadMessage::Failed { error } => {
+                        if reader_failure.is_none() {
+                            reader_failure = Some(error);
+                        }
+                        live_readers -= 1;
                     }
                 }
             }
-            DownloadReadMessage::EndOfStream => {
-                live_readers -= 1;
+            local.flush().await?;
+            local.shutdown().await.ok();
+            drop(local);
+            if let Some(error) = reader_failure {
+                return Err(error);
             }
-            DownloadReadMessage::Failed { error } => {
-                // Keep draining the remaining readers so their partial chunks
-                // still land in the resumable temporary file.
-                if reader_failure.is_none() {
-                    reader_failure = Some(error);
-                }
-                live_readers -= 1;
+            if transferred != request.total_bytes {
+                bail!(
+                    "remote file ended early: expected {} bytes, received {transferred} bytes",
+                    request.total_bytes
+                );
             }
         }
-    }
-    local.flush().await?;
-    local.shutdown().await.ok();
-    drop(local);
-    if let Some(error) = reader_failure {
-        return Err(error);
-    }
-    if transferred != request.total_bytes {
-        bail!(
-            "remote file ended early: expected {} bytes, received {transferred} bytes",
-            request.total_bytes
-        );
+        ConnectionBackend::Ftp { ftp } => {
+            // FTP data connections are single-stream by protocol design;
+            // opening many concurrent RETR handles on real servers leads to
+            // "already in transfer" rejections. We therefore download with a
+            // single stream and rely on the existing bandwidth scheduler.
+            let mut client = ftp.lock().await;
+            let mut remote = client
+                .open_read(request.remote_path)
+                .await
+                .map_err(|error| anyhow::anyhow!(error))?;
+            drop(client);
+            let mut buffer = vec![0u8; 256 * 1024];
+            loop {
+                if let Some(status) = run_gate.wait_until_running(control).await? {
+                    local.flush().await.ok();
+                    local.shutdown().await.ok();
+                    return Ok(status);
+                }
+                let Some(chunk_size) =
+                    remaining_transfer_chunk_size(request.total_bytes, transferred, buffer.len())
+                else {
+                    break;
+                };
+                let permit = match wait_for_transfer_bandwidth(
+                    run_gate,
+                    control,
+                    BandwidthDirection::Download,
+                    chunk_size,
+                )
+                .await?
+                {
+                    TransferBandwidthWaitOutcome::Ready(permit) => permit,
+                    TransferBandwidthWaitOutcome::Finished(status) => {
+                        local.flush().await.ok();
+                        local.shutdown().await.ok();
+                        return Ok(status);
+                    }
+                };
+                let read = remote.read(&mut buffer[..permit.bytes()]).await?;
+                permit.commit(read)?;
+                if read == 0 {
+                    break;
+                }
+                local.write_all(&buffer[..read]).await?;
+                transferred += read as u64;
+                progress(transferred);
+            }
+            local.flush().await?;
+            local.shutdown().await.ok();
+            drop(local);
+            if transferred != request.total_bytes {
+                bail!(
+                    "remote file ended early: expected {} bytes, received {transferred} bytes",
+                    request.total_bytes
+                );
+            }
+        }
     }
     finalize_download(
         &temporary_path,

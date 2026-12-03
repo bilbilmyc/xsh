@@ -189,6 +189,18 @@ async fn connect_read_handler(
     (session, observations)
 }
 
+/// Wrap a raw SFTP session in the `ConnectionBackend` enum used by the
+/// production transfer pipeline.
+fn ssh_backend(session: SftpSession) -> (ConnectionBackend, Arc<SftpSession>) {
+    let shared = Arc::new(session);
+    (
+        ConnectionBackend::Ssh {
+            sftp: Arc::clone(&shared),
+        },
+        shared,
+    )
+}
+
 #[tokio::test]
 async fn managed_retry_events_keep_lineage_and_original_write_policy() {
     let (session, _) = connect_read_server(Arc::new(vec![1, 2, 3]), 1024, None).await;
@@ -210,13 +222,15 @@ async fn managed_retry_events_keep_lineage_and_original_write_policy() {
                 total_bytes: 3,
                 scheduler_host_key: "fixture.example.com:22".into(),
                 destination_lease: lease,
-                session: Arc::new(session),
+                backend: ConnectionBackend::Ssh {
+                    sftp: Arc::new(session),
+                },
                 overwrite: false,
                 retry_of: Some(original_id),
                 retry_count: 2,
                 batch_id: Some(batch_id),
             },
-            |_session, _control, _gate, sink| async move {
+            |_backend, _control, _gate, sink| async move {
                 (Err(anyhow::anyhow!("injected retry failure")), sink)
             },
         )
@@ -274,7 +288,7 @@ fn download_request(destination: &Path, total_bytes: u64) -> DownloadFileRequest
         local_path: destination,
         overwrite: false,
         total_bytes,
-        modified_at_unix: Some(MODIFIED_AT_UNIX),
+        modified_at_unix: Some(u64::from(MODIFIED_AT_UNIX)),
         source_identity: SOURCE_IDENTITY,
     }
 }
@@ -282,6 +296,7 @@ fn download_request(destination: &Path, total_bytes: u64) -> DownloadFileRequest
 #[tokio::test]
 async fn protocol_download_empty_file_creates_destination() {
     let (session, observations) = connect_read_server(fixture_bytes(0), 1024, None).await;
+    let (backend, session) = ssh_backend(session);
     let directory = TestDirectory::new("download-empty-file").await;
     let destination = directory.join("repository/.git/FETCH_HEAD");
     let (_control_tx, mut control) = watch::channel(TransferControl::Running);
@@ -290,7 +305,7 @@ async fn protocol_download_empty_file_creates_destination() {
     let status = tokio::time::timeout(
         PROTOCOL_TEST_TIMEOUT,
         download_file(
-            &session,
+            &backend,
             download_request(&destination, 0),
             &mut control,
             &mut transfer_run_gate(),
@@ -323,6 +338,7 @@ async fn protocol_download_empty_file_creates_destination() {
 async fn protocol_download_empty_file_respects_overwrite_policy() {
     for overwrite in [false, true] {
         let (session, _) = connect_read_server(fixture_bytes(0), 1024, None).await;
+        let (backend, session) = ssh_backend(session);
         let directory = TestDirectory::new("download-empty-overwrite").await;
         let destination = directory.join("FETCH_HEAD");
         tokio::fs::write(&destination, b"existing contents")
@@ -337,7 +353,7 @@ async fn protocol_download_empty_file_respects_overwrite_policy() {
         let result = tokio::time::timeout(
             PROTOCOL_TEST_TIMEOUT,
             download_file(
-                &session,
+                &backend,
                 request,
                 &mut control,
                 &mut transfer_run_gate(),
@@ -376,6 +392,7 @@ async fn protocol_download_finalizes_empty_and_complete_checkpoints() {
     for (bytes, checkpoint_exists) in [(0, false), (0, true), (65_537, true)] {
         let data = fixture_bytes(bytes);
         let (session, _) = connect_read_server(Arc::clone(&data), 1024, None).await;
+        let (backend, session) = ssh_backend(session);
         let directory = TestDirectory::new("download-complete-checkpoint").await;
         let destination = directory.join("FETCH_HEAD");
         let temporary_path = download_temporary_path(&destination);
@@ -386,7 +403,7 @@ async fn protocol_download_finalizes_empty_and_complete_checkpoints() {
                 version: DOWNLOAD_RESUME_METADATA_VERSION,
                 remote_path: REMOTE_PATH.to_owned(),
                 total_bytes: bytes as u64,
-                modified_at_unix: Some(MODIFIED_AT_UNIX),
+                modified_at_unix: Some(u64::from(MODIFIED_AT_UNIX)),
                 source_identity: SOURCE_IDENTITY.to_owned(),
             },
         )
@@ -403,7 +420,7 @@ async fn protocol_download_finalizes_empty_and_complete_checkpoints() {
         let status = tokio::time::timeout(
             PROTOCOL_TEST_TIMEOUT,
             download_file(
-                &session,
+                &backend,
                 download_request(&destination, bytes as u64),
                 &mut control,
                 &mut transfer_run_gate(),
@@ -431,13 +448,14 @@ async fn protocol_download_reads_each_byte_once() {
     let data = fixture_bytes(4 * 1024 * 1024 + 137);
     let (session, observations) =
         connect_read_server(Arc::clone(&data), DOWNLOAD_CHUNK_BYTES, None).await;
+    let (backend, session) = ssh_backend(session);
     let directory = TestDirectory::new("download-wire-bytes").await;
     let destination = directory.join("archive.bin");
     let (_control, mut control) = watch::channel(TransferControl::Running);
     let status = tokio::time::timeout(
         PROTOCOL_TEST_TIMEOUT,
         download_file(
-            &session,
+            &backend,
             download_request(&destination, data.len() as u64),
             &mut control,
             &mut transfer_run_gate(),
@@ -486,8 +504,7 @@ async fn protocol_download_bounds_chunks_until_the_writer_consumes_them() {
         control,
     )
     .await
-    .unwrap();
-    let mut held = Vec::new();
+    .unwrap();    let mut held = Vec::new();
     for _ in 0..DOWNLOAD_PIPELINE_HANDLES * 2 {
         let message = tokio::time::timeout(PROTOCOL_TEST_TIMEOUT, pipeline.receiver.recv())
             .await
@@ -523,13 +540,14 @@ async fn protocol_download_recovers_when_the_first_handle_open_is_rejected() {
     );
     handler.reject_open = Some(0);
     let (session, _) = connect_read_handler(handler).await;
+    let (backend, session) = ssh_backend(session);
     let directory = TestDirectory::new("download-rejected-open").await;
     let destination = directory.join("archive.bin");
     let (_control, mut control) = watch::channel(TransferControl::Running);
     let status = tokio::time::timeout(
         PROTOCOL_TEST_TIMEOUT,
         download_file(
-            &session,
+            &backend,
             download_request(&destination, data.len() as u64),
             &mut control,
             &mut transfer_run_gate(),
@@ -575,13 +593,14 @@ async fn protocol_download_drop_releases_paused_readers() {
 async fn protocol_download_cancellation_preserves_only_the_contiguous_checkpoint() {
     let data = fixture_bytes(32 * DOWNLOAD_CHUNK_BYTES);
     let (session, _) = connect_read_server(data.clone(), 32 * 1024, None).await;
+    let (backend, session) = ssh_backend(session);
     let directory = TestDirectory::new("download-cancel").await;
     let destination = directory.join("archive.bin");
     let (sender, mut control) = watch::channel(TransferControl::Running);
     let status = tokio::time::timeout(
         PROTOCOL_TEST_TIMEOUT,
         download_file(
-            &session,
+            &backend,
             download_request(&destination, data.len() as u64),
             &mut control,
             &mut transfer_run_gate(),
@@ -616,13 +635,14 @@ async fn protocol_download_cancellation_preserves_only_the_contiguous_checkpoint
 async fn protocol_download_early_eof_does_not_deadlock_on_buffer_credit() {
     let data = fixture_bytes(2 * DOWNLOAD_CHUNK_BYTES + 17);
     let (session, _) = connect_read_server(data.clone(), 32 * 1024, None).await;
+    let (backend, session) = ssh_backend(session);
     let directory = TestDirectory::new("download-short-file").await;
     let destination = directory.join("archive.bin");
     let (_control, mut control) = watch::channel(TransferControl::Running);
     let result = tokio::time::timeout(
         PROTOCOL_TEST_TIMEOUT,
         download_file(
-            &session,
+            &backend,
             download_request(&destination, (32 * DOWNLOAD_CHUNK_BYTES) as u64),
             &mut control,
             &mut transfer_run_gate(),
@@ -640,6 +660,7 @@ async fn protocol_download_early_eof_does_not_deadlock_on_buffer_credit() {
 async fn protocol_download_handles_repeated_short_reads_without_truncation() {
     let data = fixture_bytes(2 * 1024 * 1024 + 137);
     let (session, observations) = connect_read_server(Arc::clone(&data), 32 * 1024, None).await;
+    let (backend, session) = ssh_backend(session);
     let directory = TestDirectory::new("protocol-short-read").await;
     let destination = directory.join("archive.bin");
     let (_control, mut control) = watch::channel(TransferControl::Running);
@@ -649,7 +670,7 @@ async fn protocol_download_handles_repeated_short_reads_without_truncation() {
     let status = tokio::time::timeout(
         PROTOCOL_TEST_TIMEOUT,
         download_file(
-            &session,
+            &backend,
             download_request(&destination, data.len() as u64),
             &mut control,
             &mut run_gate,
@@ -704,12 +725,13 @@ async fn protocol_download_resumes_after_an_injected_connection_loss() {
 
     let (failed_session, failed_observations) =
         connect_read_server(Arc::clone(&data), MAX_CHUNK, Some(FAILURE_OFFSET)).await;
+    let (failed_backend, failed_session) = ssh_backend(failed_session);
     let (_failed_control, mut failed_control) = watch::channel(TransferControl::Running);
     let mut failed_gate = transfer_run_gate();
     tokio::time::timeout(
         PROTOCOL_TEST_TIMEOUT,
         download_file(
-            &failed_session,
+            &failed_backend,
             download_request(&destination, data.len() as u64),
             &mut failed_control,
             &mut failed_gate,
@@ -734,7 +756,7 @@ async fn protocol_download_resumes_after_an_injected_connection_loss() {
             version: DOWNLOAD_RESUME_METADATA_VERSION,
             remote_path: REMOTE_PATH.to_owned(),
             total_bytes: data.len() as u64,
-            modified_at_unix: Some(MODIFIED_AT_UNIX),
+            modified_at_unix: Some(u64::from(MODIFIED_AT_UNIX)),
             source_identity: SOURCE_IDENTITY.to_owned(),
         }
     );
@@ -745,13 +767,14 @@ async fn protocol_download_resumes_after_an_injected_connection_loss() {
 
     let (resumed_session, resumed_observations) =
         connect_read_server(Arc::clone(&data), MAX_CHUNK, None).await;
+    let (resumed_backend, resumed_session) = ssh_backend(resumed_session);
     let (_resumed_control, mut resumed_control) = watch::channel(TransferControl::Running);
     let mut resumed_gate = transfer_run_gate();
     let mut resumed_progress = Vec::new();
     let status = tokio::time::timeout(
         PROTOCOL_TEST_TIMEOUT,
         download_file(
-            &resumed_session,
+            &resumed_backend,
             download_request(&destination, data.len() as u64),
             &mut resumed_control,
             &mut resumed_gate,
@@ -805,7 +828,7 @@ async fn protocol_resume_restarts_when_remote_samples_no_longer_match() {
             version: DOWNLOAD_RESUME_METADATA_VERSION,
             remote_path: REMOTE_PATH.to_owned(),
             total_bytes: data.len() as u64,
-            modified_at_unix: Some(MODIFIED_AT_UNIX),
+            modified_at_unix: Some(u64::from(MODIFIED_AT_UNIX)),
             source_identity: SOURCE_IDENTITY.to_owned(),
         },
     )
@@ -813,13 +836,14 @@ async fn protocol_resume_restarts_when_remote_samples_no_longer_match() {
     .unwrap();
 
     let (session, observations) = connect_read_server(Arc::clone(&data), 32 * 1024, None).await;
+    let (backend, session) = ssh_backend(session);
     let (_control, mut control) = watch::channel(TransferControl::Running);
     let mut run_gate = transfer_run_gate();
     let mut progress = Vec::new();
     let status = tokio::time::timeout(
         PROTOCOL_TEST_TIMEOUT,
         download_file(
-            &session,
+            &backend,
             download_request(&destination, data.len() as u64),
             &mut control,
             &mut run_gate,
@@ -1116,6 +1140,7 @@ async fn protocol_upload_writes_the_full_file_and_finalizes() {
     let directory = TestDirectory::new("protocol-upload").await;
     let (local_path, expected) = write_local_fixture(&directory, &data).await;
     let (session, files, observations) = connect_write_server(false, None).await;
+    let (backend, session) = ssh_backend(session);
     let (_control, mut control) = watch::channel(TransferControl::Running);
     let mut run_gate = transfer_run_gate();
     let mut progress = Vec::new();
@@ -1124,7 +1149,7 @@ async fn protocol_upload_writes_the_full_file_and_finalizes() {
         PROTOCOL_TEST_TIMEOUT,
         upload_file(
             UploadFileRequest {
-                session: &session,
+                backend: &backend,
                 local_path: &local_path,
                 remote_path: REMOTE_PATH,
                 overwrite: false,
@@ -1177,6 +1202,7 @@ async fn protocol_upload_resumes_from_a_remote_checkpoint() {
     let directory = TestDirectory::new("protocol-upload-resume").await;
     let (local_path, expected) = write_local_fixture(&directory, &data).await;
     let (session, files, observations) = connect_write_server(false, None).await;
+    let (backend, session) = ssh_backend(session);
     {
         let mut files = files.lock().unwrap();
         files.insert(
@@ -1196,7 +1222,7 @@ async fn protocol_upload_resumes_from_a_remote_checkpoint() {
         PROTOCOL_TEST_TIMEOUT,
         upload_file(
             UploadFileRequest {
-                session: &session,
+                backend: &backend,
                 local_path: &local_path,
                 remote_path: REMOTE_PATH,
                 overwrite: false,
@@ -1238,13 +1264,14 @@ async fn protocol_upload_failure_leaves_a_resumable_checkpoint() {
     let metadata_path = upload_metadata_path(REMOTE_PATH);
 
     let (failed_session, files, _failed_observations) = connect_write_server(false, Some(4)).await;
+    let (failed_backend, failed_session) = ssh_backend(failed_session);
     let (_failed_control, mut failed_control) = watch::channel(TransferControl::Running);
     let mut failed_gate = transfer_run_gate();
     let failure = tokio::time::timeout(
         PROTOCOL_TEST_TIMEOUT,
         upload_file(
             UploadFileRequest {
-                session: &failed_session,
+                backend: &failed_backend,
                 local_path: &local_path,
                 remote_path: REMOTE_PATH,
                 overwrite: false,
@@ -1276,6 +1303,7 @@ async fn protocol_upload_failure_leaves_a_resumable_checkpoint() {
 
     let (resumed_session, resumed_observations) =
         connect_write_server_over(Arc::clone(&files), false, None).await;
+    let (resumed_backend, resumed_session) = ssh_backend(resumed_session);
     let (_resumed_control, mut resumed_control) = watch::channel(TransferControl::Running);
     let mut resumed_gate = transfer_run_gate();
     let mut resumed_progress = Vec::new();
@@ -1283,7 +1311,7 @@ async fn protocol_upload_failure_leaves_a_resumable_checkpoint() {
         PROTOCOL_TEST_TIMEOUT,
         upload_file(
             UploadFileRequest {
-                session: &resumed_session,
+                backend: &resumed_backend,
                 local_path: &local_path,
                 remote_path: REMOTE_PATH,
                 overwrite: false,
@@ -1321,6 +1349,7 @@ async fn protocol_upload_replace_flow_overwrites_when_rename_is_rejected() {
     let directory = TestDirectory::new("protocol-upload-replace").await;
     let (local_path, expected) = write_local_fixture(&directory, &data).await;
     let (session, files, _observations) = connect_write_server(true, None).await;
+    let (backend, session) = ssh_backend(session);
     files
         .lock()
         .unwrap()
@@ -1332,7 +1361,7 @@ async fn protocol_upload_replace_flow_overwrites_when_rename_is_rejected() {
         PROTOCOL_TEST_TIMEOUT,
         upload_file(
             UploadFileRequest {
-                session: &session,
+                backend: &backend,
                 local_path: &local_path,
                 remote_path: REMOTE_PATH,
                 overwrite: true,

@@ -120,6 +120,7 @@ export interface SavedSession {
   forwardProfiles: ForwardProfile[];
   remoteDesktop: RemoteDesktopProfile | null;
   wsl?: WslProfile | null;
+  ftp?: FtpProfile | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -148,6 +149,7 @@ export interface SessionDraft {
   forwardProfiles: ForwardProfile[];
   remoteDesktop: RemoteDesktopProfile | null;
   wsl?: WslProfile | null;
+  ftp?: FtpProfile | null;
 }
 
 export interface SessionGroupDraft {
@@ -380,11 +382,16 @@ export type RemoteDesktopTransport = "direct" | "sshTunnel";
 
 /** What a session primarily connects to; remote-desktop sessions use the SSH
  * server only as the encrypted transport for a VNC/RDP tunnel. */
-export type SessionKind = "ssh" | "remoteDesktop" | "wsl";
+export type SessionKind = "ssh" | "remoteDesktop" | "wsl" | "sftp" | "ftp";
 
 export interface WslProfile {
   distribution: string;
   username?: string | null;
+}
+
+export interface FtpProfile {
+  passive: boolean;
+  anonymous: boolean;
 }
 
 export const remoteDesktopDefaultPort = (kind: RemoteDesktopKind): number =>

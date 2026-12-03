@@ -39,12 +39,29 @@
 .sftp-hidden-toggle { display: inline-flex; align-items: center; gap: 4px; flex: none; color: var(--muted); font-size: var(--font-xs); cursor: pointer; }
 .sftp-hidden-toggle > input { width: 12px; height: 12px; margin: 0; accent-color: var(--accent); }
 .sftp-column-head, .sftp-workspace .remote-entry { grid-template-columns: 16px minmax(0, 1fr) calc(var(--font-xs) * 7) calc(var(--font-xs) * 4.5); gap: 6px; }
-.sftp-column-head { display: grid; flex: none; align-items: center; padding: 0 13px 5px; border-bottom: 1px solid var(--line-soft); }
+.sftp-column-head { display: grid; flex: none; align-items: center; height: 28px; padding: 0 12px; border-bottom: 1px solid var(--line-soft); background: var(--panel); }
 .sftp-column-head > button { display: inline-flex; align-items: center; gap: 4px; min-height: 23px; padding: 0; border: 0; background: transparent; color: var(--muted); font-size: var(--font-xs); text-align: left; cursor: pointer; }
 .sftp-column-head > button:last-child { justify-content: end; }
 .sftp-column-head > button:hover { color: var(--text); }
-.sftp-workspace .remote-list { position: relative; flex: 1; min-height: 0; padding: 4px 5px; }
-.sftp-workspace .remote-entry { min-height: 34px; padding: 0 7px; border-radius: 3px; color: var(--text); font-size: var(--font-sm); }
+/* Local pane column head: fixed height to match the remote pane's, so the two
+   lists start on the same baseline. Two columns (icon+name / size). */
+.sftp-local-column-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: var(--font-xs);
+  white-space: nowrap;
+}
+.sftp-local-column-head > .sftp-local-colhead-spacer { flex: none; width: 16px; }
+.sftp-local-column-head > .sftp-local-colhead-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sftp-local-column-head > .sftp-local-colhead-size { flex: none; width: calc(var(--font-xs) * 4.5); text-align: right; }
+.sftp-workspace .remote-list { position: relative; flex: 1; min-height: 0; padding: 4px 8px; }
+.sftp-workspace .remote-entry { min-height: 34px; padding: 4px 6px; border-radius: 3px; color: var(--text); font-size: var(--font-xs); }
 .sftp-workspace .remote-entry-size, .sftp-workspace .remote-entry-time { display: block; min-width: 0; overflow: hidden; color: var(--muted); font: var(--font-xs)/1.6 var(--mono-font); text-overflow: ellipsis; white-space: nowrap; }
 .sftp-workspace .remote-entry-size { text-align: right; }
 .sftp-workspace .remote-entry > svg { color: var(--muted); }
@@ -82,20 +99,129 @@
 .sftp-local-destination > div { flex: 1; min-width: 0; }
 .sftp-local-destination span { display: block; margin-bottom: 2px; color: var(--faint); font-size: var(--font-xs); }
 .sftp-local-destination strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font: var(--font-xs)/1.5 var(--mono-font); }
+/* Download-destination strip rendered INSIDE the local pane (dual-pane mode):
+   keep it flush with the pane edge, separated by a hairline. */
+.sftp-local-destination-in-pane { margin: 0 -7px; border-bottom: 1px solid var(--line-soft); }
+/* The remote server directory strip when rendered inside the remote pane. */
+.sftp-location-in-pane { padding: 8px 10px 6px; border-bottom: 1px solid var(--line-soft); }
+.sftp-location-in-pane .sftp-directory-tools { margin-top: 6px; }
 .sftp-browser.sftp-browser-dual { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); min-height: 0; }
-.sftp-local-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 7px; border-right: 1px solid var(--line); }
-.sftp-local-pane > header { display: flex; flex: none; align-items: center; gap: 4px; font-size: var(--font-xs); }
+
+/* ===== Dual-pane symmetric row structure =====
+   Both the local pane and the remote pane use the SAME vertical row stack so
+   every horizontal band lines up across the gutter:
+     1. .sftp-pane-title    (本地文件 / 远程文件 + host:port)
+     2. .sftp-pane-locbar   (path strip / bookmark strip)
+     3. search row
+     4. list (flex:1)
+   Panes have NO vertical padding; each row supplies its own horizontal
+   padding so the left/right edges and every divider are pixel-aligned. */
+
+.sftp-local-pane,
+.sftp-workspace .sftp-browser-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+}
+
+/* Row 1 — pane title */
+.sftp-pane-title {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 12px;
+  border-bottom: 2px solid var(--accent);
+  background: var(--panel);
+  font-size: var(--font-xs);
+}
+.sftp-pane-title > strong { font-size: var(--font-sm); font-weight: 600; color: var(--text-strong); letter-spacing: 0.02em; }
+.sftp-pane-title-actions { margin-left: auto; display: flex; align-items: center; gap: 4px; color: var(--muted); }
+
+/* Row 2 — location bar (path / download destination) */
+.sftp-pane-locbar {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 62px;
+  padding: 6px 12px;
+  gap: 6px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--panel);
+}
+.sftp-locbar-path { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.sftp-locbar-path-nav { flex: none; display: flex; align-items: center; gap: 2px; }
+.sftp-locbar-path .remote-path { flex: 1; min-width: 0; }
+.sftp-locbar-path .remote-path input {
+  width: 100%;
+  height: 26px;
+  padding: 3px 7px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font: var(--font-xs)/1.5 var(--mono-font);
+}
+.sftp-locbar-dest { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.sftp-locbar-label { flex: none; color: var(--faint); font-size: var(--font-xs); }
+.sftp-locbar-dest > strong,
+.sftp-locbar-path > strong {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font: var(--font-xs)/1.5 var(--mono-font);
+}
+.sftp-locbar-dest > button {
+  flex: none;
+  padding: 2px 7px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--panel-raised);
+  color: var(--text);
+  font-size: var(--font-xs);
+  cursor: pointer;
+}
+
+/* Row 3 — search row */
+.sftp-pane-searchrow {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 44px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--panel);
+}
+.sftp-pane-search { flex: 1; }
+.sftp-pane-search input { height: 26px; }
+
+/* Local pane keeps its own list / footer layout below. */
+.sftp-local-pane { border-right: 1px solid var(--line); }
 .sftp-local-pane > header > strong { flex: 1; font-weight: 500; }
+/* Remote pane header: mirrors the local pane header so the dual-pane layout
+   reads symmetrically (FileZilla / WinSCP style). Only rendered in dual-pane
+   mode. */
+.sftp-remote-pane-header { display: flex; flex: none; align-items: center; gap: 8px; padding: 7px 10px; border-bottom: 1px solid var(--line); background: var(--panel); font-size: var(--font-xs); }
+.sftp-remote-pane-header > strong { font-weight: 600; color: var(--text-strong); }
+.sftp-remote-pane-header > .sftp-remote-pane-endpoint { margin-left: auto; color: var(--muted); font: var(--font-xs)/1.4 var(--mono-font); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sftp-local-path { flex: none; margin: 4px 0 7px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font: var(--font-xs)/1.5 var(--mono-font); }
 .sftp-local-pane > .sftp-search { flex: none; height: 28px; margin-bottom: 5px; }
-.sftp-local-list { flex: 1; min-height: 0; overflow: auto; scrollbar-width: thin; }
+.sftp-local-list { flex: 1; min-height: 0; overflow: auto; scrollbar-width: thin; padding: 4px 8px; }
 .sftp-local-list .sftp-local-entry { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 34px; padding: 4px 6px; border: 0; border-radius: 3px; background: transparent; color: var(--text); font-size: var(--font-xs); cursor: pointer; }
 .sftp-local-entry > span { flex: 1; min-width: 0; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
 .sftp-local-entry > small { color: var(--muted); font: var(--font-xs)/1.4 var(--mono-font); }
 .sftp-local-list .sftp-local-entry.selected { background: var(--accent-bg); }
 .sftp-local-list .sftp-local-entry:hover { background: var(--panel-hover); }
 .sftp-local-entry > .lucide-folder { color: var(--yellow); }
-.sftp-local-pane > .secondary-button { flex: none; margin-top: 7px; font-size: var(--font-xs); }
+.sftp-local-pane > .secondary-button { flex: none; margin: 7px 12px; font-size: var(--font-xs); }
 .sftp-workspace .sftp-header .sftp-connection-state { flex-shrink: 0; margin-left: auto; font-size: var(--font-xs); }
 .sftp-workspace .sftp-connection-state[data-state="connected"] { color: var(--green); }
 .sftp-workspace .sftp-connection-state[data-state="failed"] { color: var(--red); }
@@ -131,3 +257,12 @@
 .sftp-entry-list { min-height: 28px; }
 .sftp-entry-list:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .sftp-entry-list:focus-visible > [data-active="true"] { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+.sftp-ftp-warning {
+  padding: 6px 10px;
+  background: color-mix(in srgb, var(--warning, #b58900) 14%, transparent);
+  color: var(--foreground);
+  font-size: var(--font-xs);
+  border-bottom: 1px solid color-mix(in srgb, var(--warning, #b58900) 30%, transparent);
+  line-height: 1.4;
+}

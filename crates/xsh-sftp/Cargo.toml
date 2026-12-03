@@ -17,4 +17,5 @@ tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 xsh-domain = { path = "../xsh-domain" }
+xsh-ftp = { path = "../xsh-ftp" }
 xsh-ssh = { path = "../xsh-ssh" }

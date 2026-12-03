@@ -13,4 +13,5 @@ target/
 .hallmark/
 .playwright-cli/
 output/
+.workbuddy/
 apps/desktop/src-tauri/native-runtime/

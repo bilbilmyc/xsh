@@ -105,6 +105,9 @@ const BatchCommandModal = lazy(() =>
 const CommandHistoryModal = lazy(() =>
   import("./components/CommandHistoryModal").then((module) => ({ default: module.CommandHistoryModal })),
 );
+const AboutModal = lazy(() =>
+  import("./components/AboutModal").then((module) => ({ default: module.AboutModal })),
+);
 const ConnectionManagerModal = lazy(() =>
   import("./components/ConnectionManagerModal").then((module) => ({ default: module.ConnectionManagerModal })),
 );
@@ -512,6 +515,7 @@ function App() {
   const [secondaryTabId, setSecondaryTabId] = useState<string | null>(null);
   const [sidebarVisible, setSidebarVisible] = useState(() => loadSidebarVisible());
   const [onboardingVisible, setOnboardingVisible] = useState(false);
+  const [aboutVisible, setAboutVisible] = useState(false);
   const [broadcastEnabled, setBroadcastEnabled] = useState(false);
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
@@ -642,6 +646,8 @@ function App() {
     if (activeTab?.session.kind === "wsl") {
       void api.openWslDirectory(activeTab.session.id).catch(error => setToast(`无法打开 WSL 文件：${String(error)}`));
     } else if (activeTab?.session.kind === "ssh") {
+      // Only SSH sessions toggle the right-side file panel. Standalone
+      // SFTP/FTP sessions render the file panel as their main content.
       setSftpVisible(current => !current);
     }
   };
@@ -1087,6 +1093,11 @@ function App() {
       ? current
       : [...current, tab]);
     setActiveTabId(tab.id);
+    // Standalone file sessions open the file panel immediately; no terminal
+    // tab is created for them (they have no shell to show).
+    if (session.kind === "sftp" || session.kind === "ftp") {
+      setSftpVisible(true);
+    }
   };
 
   const openGroupSessions = async (group: SessionGroup) => {
@@ -1182,6 +1193,10 @@ function App() {
     });
     setSecondaryTabId((current) => current === tabId ? null : current);
   };
+
+  // Closing a standalone file-session tab: SftpPanel unmount tears down its
+  // connection, so we only need to close the tab itself.
+  const closeFileSessionTab = (tabId: string) => closeTab(tabId);
 
   const toggleTabLocked = (tabId: string) => {
     setTabs((current) => current.map((tab) => tab.id === tabId ? { ...tab, locked: !tab.locked } : tab));
@@ -1903,7 +1918,7 @@ function App() {
   };
 
   // XShell-style menu bar: 文件/编辑/查看/工具/选项/窗口/帮助.
-  const terminalAvailable = Boolean(activeTab && activeTab.session.kind !== "remoteDesktop");
+  const terminalAvailable = Boolean(activeTab && activeTab.session.kind !== "remoteDesktop" && activeTab.session.kind !== "sftp" && activeTab.session.kind !== "ftp");
   const wslFiles = activeTab?.session.kind === "wsl";
   const menuBarMenus: MenuBarMenu[] = [
     {
@@ -2022,7 +2037,7 @@ function App() {
         { label: "终端里使用 AI…", onClick: () => openGuide("ai") },
         { label: "首次启动介绍…", onClick: () => setOnboardingVisible(true) },
         { label: "检查更新…", separatorBefore: true, onClick: openUpdateSettings },
-        { label: "关于 xsh", onClick: () => setToast("xsh — 本地优先的 SSH 客户端 · SSH2 / SFTP / 端口转发 / VNC / RDP") },
+        { label: "关于 xsh", onClick: () => setAboutVisible(true) },
       ],
     },
   ];
@@ -2190,6 +2205,35 @@ function App() {
                     />
                   );
                 }
+                if (tab.session.kind === "sftp" || tab.session.kind === "ftp") {
+                  // Standalone file sessions render the file panel as the MAIN
+                  // content (they have no terminal / shell to show). This must
+                  // not depend on the right-side tool panel, which stays hidden
+                  // for these sessions — otherwise the tab body is an empty
+                  // black pane and the panel never mounts (so it never
+                  // connects or reports an error).
+                  return (
+                    <div
+                      key={`${tab.id}:${tab.connectionVersion}`}
+                      className="terminal-stage-pane file-session-pane"
+                      hidden={!paneVisible}
+                    >
+                      <Suspense fallback={<div className="panel-message">正在加载文件面板…</div>}>
+                        <SftpPanel session={tab.session}
+                          terminalConnectionId={null}
+                          locationRequest={remoteLocationRequest?.sessionId === tab.session.id ? remoteLocationRequest : null}
+                          terminalDirectory={null}
+                          onOpenTerminalDirectory={() => undefined}
+                          globalTransferConcurrency={preferences.globalSftpTransferConcurrency}
+                          expanded
+                          onExpandedChange={() => undefined}
+                          onClose={() => closeFileSessionTab(tab.id)}
+                          onToast={setToast}
+                          onConnectionStateChange={(state) => handleTerminalStateChange(tab.id, state)} />
+                      </Suspense>
+                    </div>
+                  );
+                }
                 return (
                 <TerminalPaneHost
                   key={`${tab.id}:${tab.connectionVersion}`}
@@ -2264,7 +2308,7 @@ function App() {
             onOpenAiSettings={() => openSettings("ai")}
             onClose={() => setSideTool(null)}>
             {sftpVisible && activeTab?.session.kind === "ssh" && (
-              <Suspense fallback={<div className="panel-message">正在加载 SFTP…</div>}>
+              <Suspense fallback={<div className="panel-message">正在加载文件面板…</div>}>
                 <SftpPanel key={`${activeTab.session.id}:${sessionEndpoint(activeTab.session)}`} session={activeTab.session}
                   terminalConnectionId={activeTab.state === "connected" ? connectionIds[activeTab.id] : null}
                   locationRequest={remoteLocationRequest?.sessionId === activeTab.session.id ? remoteLocationRequest : null}
@@ -2364,7 +2408,7 @@ function App() {
             : sessionEndpoint(activeTab.session),
           state: activeTab.state,
           label: connectionStateLabel(activeTab.state),
-          protocol: wslFiles ? "WSL" : activeTab.session.kind === "remoteDesktop" ? (activeTab.session.remoteDesktop?.kind ?? "远程桌面").toUpperCase() : "SSH2",
+          protocol: wslFiles ? "WSL" : activeTab.session.kind === "remoteDesktop" ? (activeTab.session.remoteDesktop?.kind ?? "远程桌面").toUpperCase() : activeTab.session.kind === "ftp" ? "FTP" : activeTab.session.kind === "sftp" ? "SFTP" : "SSH2",
         } : null}
         openCount={tabs.length}
         connectedCount={connectedTabs.length}
@@ -2493,6 +2537,12 @@ function App() {
           onOpenSshConfig={openOnboardingSshConfig}
           onDismiss={dismissOnboarding}
         />
+      )}
+
+      {aboutVisible && (
+        <Suspense fallback={null}>
+          <AboutModal version="0.4.0" onClose={() => setAboutVisible(false)} />
+        </Suspense>
       )}
 
       {guideVisible && <BeginnerGuide open initialTopic={guideTopic}

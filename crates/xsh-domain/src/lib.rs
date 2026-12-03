@@ -143,6 +143,28 @@ const fn default_trigger_cooldown_seconds() -> u16 {
     30
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FtpProfile {
+    /// Passive mode is the only supported mode in this version; the field is
+    /// kept so a future active-mode implementation can migrate saved rows.
+    #[serde(default = "default_true")]
+    pub passive: bool,
+    /// Use anonymous FTP login (`anonymous` user with an empty or email
+    /// password). When set, the saved credential is ignored.
+    #[serde(default)]
+    pub anonymous: bool,
+}
+
+impl Default for FtpProfile {
+    fn default() -> Self {
+        Self {
+            passive: true,
+            anonymous: false,
+        }
+    }
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -198,6 +220,13 @@ pub enum SessionKind {
     Ssh,
     RemoteDesktop,
     Wsl,
+    /// Standalone SFTP-only session: connect to an SSH server, request the
+    /// SFTP subsystem, and present the file panel as the primary surface
+    /// (no terminal tab). Useful for SFTP-only accounts that have no shell.
+    Sftp,
+    /// Plain FTP session (no encryption). The UI shows a persistent
+    /// cleartext warning. Only passive mode is supported in this version.
+    Ftp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -392,6 +421,9 @@ pub struct SavedSession {
     pub remote_desktop: Option<RemoteDesktopProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wsl: Option<WslProfile>,
+    /// FTP-specific settings; only meaningful when `kind == SessionKind::Ftp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ftp: Option<FtpProfile>,
     pub initial_directory: Option<String>,
     /// Optional command sent once after the interactive shell is ready.
     #[serde(default)]
@@ -437,6 +469,9 @@ pub struct SessionDraft {
     pub remote_desktop: Option<RemoteDesktopProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wsl: Option<WslProfile>,
+    /// FTP-specific settings; only meaningful when `kind == SessionKind::Ftp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ftp: Option<FtpProfile>,
     pub initial_directory: Option<String>,
     /// Optional command sent once after the interactive shell is ready.
     #[serde(default)]

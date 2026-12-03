@@ -942,7 +942,57 @@ async fn connect_sftp(
     if session.kind == xsh_domain::SessionKind::Wsl {
         return Err("请使用 WSL 的资源管理器入口浏览文件".into());
     }
+    // Plain FTP sessions take a dedicated path: no host-key check, no SSH
+    // transport, password or anonymous login only.
+    if session.kind == xsh_domain::SessionKind::Ftp {
+        let ftp_profile = session.ftp.clone().unwrap_or_default();
+        let password = if ftp_profile.anonymous {
+            None
+        } else {
+            match &session.authentication {
+                xsh_domain::AuthenticationMethod::Password { credential_ref } => {
+                    let reference = credential_ref.as_ref().ok_or_else(|| {
+                        "FTP 会话没有保存密码，请编辑会话并重新保存密码".to_owned()
+                    })?;
+                    let secret = credential_get(
+                        Arc::clone(&state.credentials),
+                        reference.to_owned(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        format!("无法读取 FTP 会话的 XSH 本地凭据：{error}")
+                    })?;
+                    Some(String::from(secret.as_str()))
+                }
+                _ => {
+                    return Err("FTP 会话仅支持密码认证或匿名登录".into());
+                }
+            }
+        };
+        let result = state
+            .sftp
+            .connect_ftp(
+                Some(session_id),
+                &session.host,
+                session.port,
+                &session.username,
+                password,
+                ftp_profile.anonymous,
+            )
+            .await
+            .map_err(display_error)?;
+        return Ok(SftpConnectResponse::Connected {
+            connection_id: result.connection_id,
+        });
+    }
     let known_host = find_known_host_for(&state, &session.host, session.port).await?;
+    // Standalone SFTP sessions always open their own connection; only SSH
+    // terminal sessions can share an existing authenticated transport.
+    let terminal_connection_id = if session.kind == xsh_domain::SessionKind::Sftp {
+        None
+    } else {
+        terminal_connection_id
+    };
     if let (Some(id), Some(key)) = (terminal_connection_id, known_host.as_ref())
         && let Some(transport) = state
             .ssh
@@ -2604,6 +2654,7 @@ mod tests {
             forward_profiles: Vec::new(),
             remote_desktop: None,
             wsl: None,
+            ftp: None,
             initial_directory: None,
             startup_command: None,
             keepalive_seconds: 30,

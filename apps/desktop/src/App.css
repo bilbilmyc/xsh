@@ -1507,6 +1507,124 @@ select {
   pointer-events: none;
 }
 
+/* Standalone SFTP/FTP file session: fills the terminal stage as the main
+   content (these sessions have no terminal to show). SftpPanel is a flex
+   column that must stretch to the full pane height. */
+.file-session-pane {
+  position: absolute;
+  inset: 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: #0b0f14;
+}
+
+.file-session-pane[hidden] {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.file-session-pane > .sftp-panel,
+.file-session-pane > * {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* When the file panel is the MAIN content (standalone SFTP/FTP session),
+   it must fill the whole stage rather than the default narrow sidebar width. */
+.file-session-pane > .sftp-panel {
+  width: 100%;
+  max-width: none;
+  border-left: 0;
+}
+
+/* ===== Visual hierarchy for the full-width file workspace =====
+   The default SftpPanel styling assumes a narrow right-side rail where the
+   surrounding chrome already frames it. As the MAIN content on a wide,
+   dark stage the panes bleed into one another (the 1px --line divider is
+   nearly invisible on --panel). These overrides only apply inside
+   .file-session-pane, so SSH sessions keep the compact rail look. */
+
+/* Overall background sits between the stage and the panes. Use a FLEX column
+   instead of the default 6-row grid: the grid's `minmax(0,1fr)` row lands on
+   the wrong element when the FTP warning banner or auth challenge is present
+   (7 children vs 6 defined rows), which made the file browser collapse and
+   overlap the bookmark strip. Flex keeps every strip natural height and lets
+   the browser absorb the remaining space. */
+.file-session-pane > .sftp-panel.sftp-workspace {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-deep, #0b0f14);
+}
+
+.file-session-pane .sftp-header,
+.file-session-pane .sftp-ftp-warning,
+.file-session-pane .sftp-primary-actions,
+.file-session-pane .sftp-location,
+.file-session-pane .sftp-local-destination {
+  flex: none;
+}
+
+/* The browser (local + remote columns) is the only flexible region. */
+.file-session-pane .sftp-browser {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* Transfer section (bottom) keeps a bounded natural height. */
+.file-session-pane .sftp-transfer-section {
+  flex: none;
+}
+
+/* Local pane: raised a touch so the two columns are clearly distinct. */
+.file-session-pane .sftp-local-pane {
+  background: var(--panel-raised, #141c26);
+  border-right: 1px solid var(--line, #2b3c4d);
+}
+
+/* Remote browser pane: slightly recessed so it reads as the "canvas". */
+.file-session-pane .sftp-browser-pane {
+  background: var(--bg-deep, #0b0f14);
+}
+
+/* The dual-pane gutter needs to be visible in both themes. The row structure
+   (title / locbar / search / list) is defined once in SftpPanel.css with
+   matching heights + paddings on both sides; here we only set the pane
+   backgrounds and the inter-column divider. */
+.file-session-pane .sftp-browser-dual {
+  height: 100%;
+  gap: 1px;
+  background: var(--line, #2b3c4d);
+}
+
+.file-session-pane .sftp-local-pane {
+  background: var(--panel-raised, #141c26);
+}
+
+.file-session-pane .sftp-browser-pane {
+  background: var(--bg-deep, #0b0f14);
+}
+
+.file-session-pane .sftp-local-list,
+.file-session-pane .sftp-workspace .remote-list {
+  background: var(--bg, #0c1118);
+}
+
+:root[data-theme="light"] .file-session-pane .sftp-local-pane,
+:root[data-theme="light"] .file-session-pane .sftp-pane-title,
+:root[data-theme="light"] .file-session-pane .sftp-pane-locbar,
+:root[data-theme="light"] .file-session-pane .sftp-pane-searchrow,
+:root[data-theme="light"] .file-session-pane .sftp-column-head {
+  background: var(--panel, #ffffff);
+}
+
+:root[data-theme="light"] .file-session-pane .sftp-browser-pane,
+:root[data-theme="light"] .file-session-pane .sftp-local-list,
+:root[data-theme="light"] .file-session-pane .sftp-workspace .remote-list {
+  background: var(--bg, #f6f7f9);
+}
+
 .rd-pane-header {
   flex: none;
   display: flex;
@@ -6484,5 +6602,156 @@ body.resizing-terminal-split .split-divider.horizontal * { cursor: row-resize !i
 
   .primary-button:active, .secondary-button:active, .icon-button:active {
     transform: none;
+  }
+}
+
+/* ===== About modal ===== */
+.about-modal {
+  width: min(560px, calc(100vw - 48px));
+  max-height: min(680px, calc(100vh - 48px));
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  overflow: hidden;
+  border: 1px solid #2b3c4d;
+  border-radius: 10px;
+  background: #111923;
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.58), 0 1px 0 rgba(255, 255, 255, 0.035) inset;
+  outline: none;
+}
+
+.about-body {
+  overflow-y: auto;
+  padding: 20px 24px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.about-hero {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid #1e2d3d;
+}
+
+.about-logo {
+  width: 56px;
+  height: 56px;
+  display: grid;
+  place-items: center;
+  border-radius: 14px;
+  background: linear-gradient(135deg, #1b8aa4, #53c5df);
+  color: #fff;
+  font-size: 28px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.about-hero-text strong {
+  font-size: 20px;
+  font-weight: 600;
+  color: #e2e8f0;
+}
+
+.about-version {
+  margin-left: 8px;
+  font-size: 12px;
+  color: #64748b;
+  background: #1e2d3d;
+  padding: 2px 8px;
+  border-radius: 4px;
+}
+
+.about-hero-text p {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: #94a3b8;
+}
+
+.about-features {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.about-feature {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+
+.about-feature-icon {
+  font-size: 20px;
+  line-height: 1;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.about-feature strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: #cbd5e1;
+}
+
+.about-feature p {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: #64748b;
+  line-height: 1.4;
+}
+
+.about-links {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #475569;
+  padding-top: 12px;
+  border-top: 1px solid #1e2d3d;
+}
+
+:root[data-theme="light"] .about-modal {
+  border-color: #d1d5db;
+  background: #ffffff;
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.18), 0 1px 0 rgba(255, 255, 255, 0.6) inset;
+}
+
+:root[data-theme="light"] .about-hero {
+  border-bottom-color: #e5e7eb;
+}
+
+:root[data-theme="light"] .about-logo {
+  background: linear-gradient(135deg, #0e7490, #0891b2);
+}
+
+:root[data-theme="light"] .about-hero-text strong {
+  color: #1f2937;
+}
+
+:root[data-theme="light"] .about-version {
+  color: #6b7280;
+  background: #f3f4f6;
+}
+
+:root[data-theme="light"] .about-hero-text p {
+  color: #6b7280;
+}
+
+:root[data-theme="light"] .about-feature strong {
+  color: #374151;
+}
+
+:root[data-theme="light"] .about-feature p {
+  color: #9ca3af;
+}
+
+:root[data-theme="light"] .about-links {
+  color: #9ca3af;
+  border-top-color: #e5e7eb;
+}
+
+@media (max-width: 520px) {
+  .about-features {
+    grid-template-columns: 1fr;
   }
 }

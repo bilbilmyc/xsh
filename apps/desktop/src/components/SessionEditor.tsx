@@ -73,6 +73,8 @@ export function SessionEditor({
   const [kind, setKind] = useState<SessionKind>(session?.kind ?? mode);
   const isRemoteDesktop = kind === "remoteDesktop";
   const isWsl = kind === "wsl";
+  const isFileSession = kind === "sftp" || kind === "ftp";
+  const isFtp = kind === "ftp";
   const [distribution, setDistribution] = useState(session?.wsl?.distribution ?? "");
   const [linuxUser, setLinuxUser] = useState(session?.wsl?.username ?? "");
   const [distributions, setDistributions] = useState<string[]>([]);
@@ -100,7 +102,17 @@ export function SessionEditor({
   const existingProxyAuth = session?.proxyJumpAuthentication ?? null;
   const [name, setName] = useState(session?.name ?? initialAddress?.host ?? "");
   const [host, setHost] = useState(session?.host ?? initialAddress?.host ?? "");
-  const [port, setPort] = useState(String(session?.port ?? initialAddress?.port ?? 22));
+  const [port, setPort] = useState(String(session?.port ?? initialAddress?.port ?? (session?.kind === "ftp" || mode === "ftp" ? 21 : 22)));
+  // Switching protocol in the new-session form updates the port to that
+  // protocol's conventional default (FTP 21, everything else 22) so the user
+  // does not have to correct it by hand.
+  const onKindChange = (next: SessionKind) => {
+    setKind(next);
+    setError(null);
+    if (!session && !initialAddress?.port) {
+      setPort(String(next === "ftp" ? 21 : 22));
+    }
+  };
   const [username, setUsername] = useState(session?.username ?? initialAddress?.username ?? "");
   const [proxyJump, setProxyJump] = useState(session?.proxyJump ?? "");
   const [proxyJumpUsername, setProxyJumpUsername] = useState(
@@ -213,8 +225,10 @@ export function SessionEditor({
   const [remoteDesktopLaunchViewer, setRemoteDesktopLaunchViewer] = useState(
     session?.remoteDesktop?.launchViewer ?? false,
   );
-  // Direct remote-desktop sessions carry no SSH transport at all.
-  const usesSshTransport = !isWsl && (!isRemoteDesktop || remoteDesktopTransport === "sshTunnel");
+  const [ftpAnonymous, setFtpAnonymous] = useState(session?.ftp?.anonymous ?? false);
+  // Direct remote-desktop sessions and standalone file sessions carry no SSH
+  // terminal transport at all.
+  const usesSshTransport = !isWsl && !isFileSession && (!isRemoteDesktop || remoteDesktopTransport === "sshTunnel");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const passwordSaved = session?.authentication.type === "password"
@@ -227,8 +241,18 @@ export function SessionEditor({
     && isLocalCredentialRef(existingProxyAuth.passphraseRef);
 
   const title = useMemo(
-    () => (session ? `编辑 ${session.name}` : isWsl ? "新建 WSL 会话" : isRemoteDesktop ? "新建远程桌面" : "新建 SSH 会话"),
-    [session, isRemoteDesktop, isWsl],
+    () => (session
+      ? `编辑 ${session.name}`
+      : isWsl
+        ? "新建 WSL 会话"
+        : isRemoteDesktop
+          ? "新建远程桌面"
+          : kind === "sftp"
+            ? "新建 SFTP 文件会话"
+            : isFtp
+              ? "新建 FTP 文件会话"
+              : "新建 SSH 会话"),
+    [session, isRemoteDesktop, isWsl, isFtp, kind],
   );
 
   const refreshAgentKeys = async () => {
@@ -313,10 +337,13 @@ export function SessionEditor({
     let sessionPersisted = false;
     try {
       const portText = port.trim();
-      if (usesSshTransport && !/^\d+$/.test(portText)) throw new Error("请输入有效的 SSH 端口（默认 22）");
+      const isFileSessionKind = kind === "sftp" || kind === "ftp";
+      if ((usesSshTransport || isFileSessionKind) && !/^\d+$/.test(portText)) {
+        throw new Error(isFtp ? "请输入有效的 FTP 端口（默认 21）" : "请输入有效的 SSH 端口（默认 22）");
+      }
       const parsedPort = Number(portText);
-      if (usesSshTransport && (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535)) {
-        throw new Error("SSH 端口必须在 1 到 65535 之间");
+      if ((usesSshTransport || isFileSessionKind) && (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535)) {
+        throw new Error(isFtp ? "FTP 端口必须在 1 到 65535 之间" : "SSH 端口必须在 1 到 65535 之间");
       }
 
       if (isWsl) {
@@ -330,11 +357,14 @@ export function SessionEditor({
       const normalizedName = name.trim() || (isWsl ? distribution : "");
       const normalizedHost = host.trim();
       const normalizedUsername = username.trim();
-      // Direct remote-desktop sessions have no SSH transport, so its fields
-      // are neither required nor duplicated-checked.
+      // Direct remote-desktop sessions and file sessions have their own
+      // host validation; SSH-transport requirements do not apply.
       if (!normalizedName) throw new Error("请输入会话名称");
       if (usesSshTransport && !normalizedHost) throw new Error("请输入 SSH 主机");
       if (usesSshTransport && !normalizedUsername) throw new Error("请输入 SSH 用户名");
+      if (isFileSession && !normalizedHost) throw new Error(isFtp ? "请输入 FTP 主机" : "请输入 SSH 主机");
+      if (isFileSession && !isFtp && !normalizedUsername) throw new Error("请输入 SSH 用户名");
+      if (isFtp && !ftpAnonymous && !normalizedUsername) throw new Error("请输入 FTP 用户名，或勾选匿名登录");
 
       const duplicateTarget = usesSshTransport
         ? sessions.find((candidate) =>
@@ -366,10 +396,28 @@ export function SessionEditor({
       let authentication: AuthenticationMethod;
       if (isWsl) {
         authentication = { type: "agent", identityFingerprint: null };
-      } else if (!usesSshTransport) {
+      } else if (!usesSshTransport && !isFileSession) {
         // Direct remote-desktop sessions never open an SSH connection; keep
         // whatever authentication is stored (agent needs no secrets).
         authentication = session?.authentication ?? { type: "agent", identityFingerprint: null };
+      } else if (isFtp) {
+        // FTP only supports password (or anonymous). Anonymous clears any
+        // saved credential reference so the vault does not retain it.
+        if (ftpAnonymous) {
+          authentication = { type: "password", credentialRef: null };
+        } else {
+          let credentialRef =
+            session?.authentication.type === "password"
+              && isLocalCredentialRef(session.authentication.credentialRef)
+              ? session.authentication.credentialRef
+              : null;
+          if (password) {
+            credentialRef = await api.createCredential("password", password);
+            createdCredentialRefs.push(credentialRef);
+          }
+          if (!credentialRef) throw new Error("请输入 FTP 密码，或勾选匿名登录");
+          authentication = { type: "password", credentialRef };
+        }
       } else if (authType === "password") {
         let credentialRef =
           session?.authentication.type === "password"
@@ -535,6 +583,7 @@ export function SessionEditor({
       const draft: SessionDraft = {
         kind,
         wsl: isWsl ? { distribution, username: linuxUser.trim() || null } : null,
+        ftp: isFtp ? { passive: true, anonymous: ftpAnonymous } : null,
         groupId: groupId || null,
         name: normalizedName,
         host: isWsl ? "" : normalizedHost,
@@ -741,8 +790,15 @@ export function SessionEditor({
             <div className="form-grid">
               {!session && mode !== "remoteDesktop" && isWindows() && (
                 <label className="field field-span-2"><span>会话类型</span>
-                  <select value={kind} onChange={event => { setKind(event.target.value as SessionKind); setError(null); }}>
-                    <option value="ssh">SSH</option><option value="wsl">本机 WSL</option>
+                  <select value={kind} onChange={event => onKindChange(event.target.value as SessionKind)}>
+                    <option value="ssh">SSH</option><option value="wsl">本机 WSL</option><option value="sftp">SFTP（仅文件）</option><option value="ftp">FTP（仅文件，明文）</option>
+                  </select>
+                </label>
+              )}
+              {!session && mode !== "remoteDesktop" && !isWindows() && (
+                <label className="field field-span-2"><span>会话类型</span>
+                  <select value={kind} onChange={event => onKindChange(event.target.value as SessionKind)}>
+                    <option value="ssh">SSH</option><option value="sftp">SFTP（仅文件）</option><option value="ftp">FTP（仅文件，明文）</option>
                   </select>
                 </label>
               )}
@@ -767,10 +823,16 @@ export function SessionEditor({
                 <label className="field"><span>Linux 用户（可选）</span><input value={linuxUser} onChange={event => setLinuxUser(event.target.value)} placeholder="发行版默认用户" /></label>
                 <label className="field"><span>起始目录（可选）</span><input value={initialDirectory} onChange={event => setInitialDirectory(event.target.value)} placeholder="~" spellCheck={false} /></label>
               </>}
-              {usesSshTransport && !isRemoteDesktop && <>
+              {isFileSession && !isFtp && <>
                 <label className="field field-span-2"><span>主机</span><input value={host} onChange={(e) => setHost(e.target.value)} placeholder="server.example.com" /></label>
-                <label className="field"><span>端口</span><input type="text" inputMode="numeric" pattern="[0-9]*" value={port} onChange={(e) => setPort(e.target.value.replace(/[^0-9]/g, ""))} placeholder="22" aria-label="SSH 端口" /></label>
+                <label className="field"><span>端口</span><input type="text" inputMode="numeric" pattern="[0-9]*" value={port} onChange={(e) => setPort(e.target.value.replace(/[^0-9]/g, ""))} placeholder="22" aria-label="SFTP 端口" /></label>
                 <label className="field"><span>用户名</span><input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="deploy" /></label>
+              </>}
+              {isFtp && <>
+                <label className="field field-span-2"><span>FTP 主机</span><input value={host} onChange={(e) => setHost(e.target.value)} placeholder="ftp.example.com" /></label>
+                <label className="field"><span>端口</span><input type="text" inputMode="numeric" pattern="[0-9]*" value={port} onChange={(e) => setPort(e.target.value.replace(/[^0-9]/g, ""))} placeholder="21" aria-label="FTP 端口" /></label>
+                <label className="field"><span>用户名</span><input value={username} onChange={(e) => setUsername(e.target.value)} placeholder={ftpAnonymous ? "anonymous" : "ftpuser"} disabled={ftpAnonymous} /></label>
+                <label className="check-row field-span-2"><span><input type="checkbox" checked={ftpAnonymous} onChange={(e) => setFtpAnonymous(e.target.checked)} />匿名登录（以 anonymous 用户访问公共服务器）</span></label>
               </>}
             </div>
           </div>
@@ -802,7 +864,16 @@ export function SessionEditor({
           )}
 
 
-          {!isRemoteDesktop && (
+          {isFtp && !ftpAnonymous && (
+            <div className="form-section">
+              <div className="section-heading"><KeyRound size={15} />FTP 密码</div>
+              <p className="section-description">FTP 以明文传输凭据，仅在信任的网络中使用；密码仍保存在本机 XSH 凭据库中。</p>
+              <label className="field"><span>密码 {passwordSaved && <em className="credential-saved-badge">•••••••• 已保存</em>}</span><input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder={passwordSaved ? "留空保持已保存的密码" : "请输入 FTP 密码"} autoComplete="new-password" /></label>
+            </div>
+          )}
+
+
+          {!isRemoteDesktop && !isFileSession && (
           <details className="form-section session-advanced-section" open={session ? true : undefined}>
             <summary className="session-advanced-summary"><ChevronDown size={14} /><strong>高级选项</strong><span>初次连接可跳过</span></summary>
             <p className="section-description">连接后行为、终端外观和标签等低频设置按需配置。</p>
