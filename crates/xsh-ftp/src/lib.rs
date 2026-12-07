@@ -147,10 +147,7 @@ impl FtpClient {
     /// Fallback for servers without MLSD: use LIST and parse the classic
     /// Unix `ls -l` shape. Returns an error if every line fails to parse so
     /// the caller can surface a clear "server dialect unsupported" message.
-    async fn list_fallback(
-        &mut self,
-        canonical: &str,
-    ) -> Result<Vec<RemoteEntry>, FtpClientError> {
+    async fn list_fallback(&mut self, canonical: &str) -> Result<Vec<RemoteEntry>, FtpClientError> {
         let lines = self
             .inner
             .list(Some(canonical))
@@ -243,8 +240,7 @@ impl FtpClient {
         for entry in entries {
             match entry.file_type {
                 RemoteFileType::Directory => {
-                    Box::pin(self.remove_directory_recursive_inner(&entry.path, depth + 1))
-                        .await?;
+                    Box::pin(self.remove_directory_recursive_inner(&entry.path, depth + 1)).await?;
                 }
                 _ => {
                     self.remove_file(&entry.path).await?;
@@ -364,11 +360,13 @@ impl<T: suppaftp::tokio::TokioTlsStream + Send> FtpWriter<T> {
 impl<T: suppaftp::tokio::TokioTlsStream + Send + Unpin + 'static> FtpWriteStream for FtpWriter<T> {
     fn finish(
         mut self: Box<Self>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), FtpClientError>> + Send>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), FtpClientError>> + Send>>
+    {
         Box::pin(async move {
-            let stream = self.inner.take().ok_or_else(|| {
-                FtpClientError::Transfer("writer already finished".into())
-            })?;
+            let stream = self
+                .inner
+                .take()
+                .ok_or_else(|| FtpClientError::Transfer("writer already finished".into()))?;
             stream
                 .finish()
                 .await

@@ -1368,8 +1368,10 @@ impl TransferProgressReporter {
                         // Keep the previously reported rate while throttled;
                         // refreshing it here would again use the tiny gap
                         // between raw progress callbacks, not the emit window.
-                        if !matches!(current.status, TransferStatus::Queued | TransferStatus::Running)
-                        {
+                        if !matches!(
+                            current.status,
+                            TransferStatus::Queued | TransferStatus::Running
+                        ) {
                             current.speed_bytes_per_second = Some(0);
                         }
                     }
@@ -1490,8 +1492,12 @@ struct ActiveSftpConnection {
 
 #[derive(Clone)]
 enum ConnectionBackend {
-    Ssh { sftp: Arc<SftpSession> },
-    Ftp { ftp: Arc<tokio::sync::Mutex<xsh_ftp::FtpClient>> },
+    Ssh {
+        sftp: Arc<SftpSession>,
+    },
+    Ftp {
+        ftp: Arc<tokio::sync::Mutex<xsh_ftp::FtpClient>>,
+    },
 }
 
 enum SftpTransport {
@@ -1970,9 +1976,7 @@ impl SftpManager {
             .ok_or(SftpManagerError::ConnectionNotFound(connection_id))?;
         match &connection.backend {
             ConnectionBackend::Ssh { sftp } => {
-                sftp.close()
-                    .await
-                    .context("failed to close SFTP session")?;
+                sftp.close().await.context("failed to close SFTP session")?;
             }
             ConnectionBackend::Ftp { .. } => {
                 // Drop the client; the inner `quit()` runs on Drop via our
@@ -2340,10 +2344,7 @@ impl SftpManager {
                     .metadata(remote_path.clone())
                     .await
                     .context("failed to read remote file metadata")?;
-                (
-                    remote_metadata.len(),
-                    remote_metadata.mtime.map(u64::from),
-                )
+                (remote_metadata.len(), remote_metadata.mtime.map(u64::from))
             }
             ConnectionBackend::Ftp { ftp } => {
                 let mut client = ftp.lock().await;

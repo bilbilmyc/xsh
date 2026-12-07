@@ -504,7 +504,8 @@ async fn protocol_download_bounds_chunks_until_the_writer_consumes_them() {
         control,
     )
     .await
-    .unwrap();    let mut held = Vec::new();
+    .unwrap();
+    let mut held = Vec::new();
     for _ in 0..DOWNLOAD_PIPELINE_HANDLES * 2 {
         let message = tokio::time::timeout(PROTOCOL_TEST_TIMEOUT, pipeline.receiver.recv())
             .await

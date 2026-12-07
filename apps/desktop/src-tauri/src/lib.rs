@@ -954,14 +954,12 @@ async fn connect_sftp(
                     let reference = credential_ref.as_ref().ok_or_else(|| {
                         "FTP 会话没有保存密码，请编辑会话并重新保存密码".to_owned()
                     })?;
-                    let secret = credential_get(
-                        Arc::clone(&state.credentials),
-                        reference.to_owned(),
-                    )
-                    .await
-                    .map_err(|error| {
-                        format!("无法读取 FTP 会话的 XSH 本地凭据：{error}")
-                    })?;
+                    let secret =
+                        credential_get(Arc::clone(&state.credentials), reference.to_owned())
+                            .await
+                            .map_err(|error| {
+                                format!("无法读取 FTP 会话的 XSH 本地凭据：{error}")
+                            })?;
                     Some(String::from(secret.as_str()))
                 }
                 _ => {
