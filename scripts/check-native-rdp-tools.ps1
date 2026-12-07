@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 
 if (-not (Get-Command cmake.exe -ErrorAction SilentlyContinue)) {
   throw '构建内置 RDP 需要 CMake 3.18 或更高版本。请安装 CMake 并加入 PATH。'

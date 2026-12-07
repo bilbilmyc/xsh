@@ -2541,7 +2541,7 @@ function App() {
 
       {aboutVisible && (
         <Suspense fallback={null}>
-          <AboutModal version="0.4.0" onClose={() => setAboutVisible(false)} />
+          <AboutModal version={version} onClose={() => setAboutVisible(false)} />
         </Suspense>
       )}
 

@@ -65,6 +65,7 @@ const MIN_SIDEBAR_WIDTH = 190;
 const MAX_SIDEBAR_WIDTH = 360;
 const RECENT_SESSIONS_STORAGE_KEY = "xsh.session-sidebar.recent.v1";
 const FAVORITES_EXPANDED_STORAGE_KEY = "xsh.session-sidebar.favorites-expanded";
+const COLLAPSED_GROUPS_STORAGE_KEY = "xsh.session-sidebar.collapsed-groups.v1";
 
 export function SessionSidebar({
   groups,
@@ -107,7 +108,10 @@ export function SessionSidebar({
   const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth);
   const [isResizing, setIsResizing] = useState(false);
   const [dragFeedback, setDragFeedback] = useState<string | null>(null);
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  // Default to collapsed on first launch so a large library stays fast;
+  // afterwards the user's explicit expand/collapse choices persist across
+  // restarts.
+  const [collapsed, setCollapsed] = useState<Set<string>>(loadCollapsedGroups);
   const searchRef = useRef<HTMLInputElement>(null);
   const treeRef = useRef<HTMLDivElement>(null);
   const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -129,6 +133,23 @@ export function SessionSidebar({
   useEffect(() => {
     window.localStorage.setItem(FAVORITES_EXPANDED_STORAGE_KEY, String(favoritesExpanded));
   }, [favoritesExpanded]);
+
+  useEffect(() => {
+    window.localStorage.setItem(COLLAPSED_GROUPS_STORAGE_KEY, JSON.stringify([...collapsed]));
+  }, [collapsed]);
+
+  // Drop persisted collapse entries for groups that no longer exist so the
+  // stored value stays bounded as groups are created and deleted. Skip when
+  // groups is still empty (initial async load not finished) so we don't
+  // wipe the restored collapse state before the data arrives.
+  useEffect(() => {
+    if (groups.length === 0) return;
+    setCollapsed((current) => {
+      const validIds = new Set(groups.map((group) => group.id));
+      const pruned = new Set([...current].filter((id) => validIds.has(id)));
+      return pruned.size === current.size ? current : pruned;
+    });
+  }, [groups]);
 
   useEffect(() => {
     recentSessionsRef.current = recentSessions;
@@ -956,5 +977,17 @@ function loadRecentSessions(): Record<string, number> {
     return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, number] => typeof entry[1] === "number"));
   } catch {
     return {};
+  }
+}
+
+function loadCollapsedGroups(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(COLLAPSED_GROUPS_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((id): id is string => typeof id === "string"));
+  } catch {
+    return new Set();
   }
 }
