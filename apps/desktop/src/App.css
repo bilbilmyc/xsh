@@ -6715,3 +6715,105 @@ body.resizing-terminal-split .split-divider.horizontal * { cursor: row-resize !i
     grid-template-columns: 1fr;
   }
 }
+
+/* Recovery surface for a crashed render area. Backed by theme tokens so it
+   stays readable across all ten UI themes. */
+.error-boundary {
+  display: grid;
+  place-items: center;
+  min-height: 0;
+  height: 100%;
+  padding: 24px;
+  background: var(--bg-deep);
+  overflow: auto;
+}
+
+.error-boundary-card {
+  display: grid;
+  gap: 10px;
+  max-width: 620px;
+  padding: 22px 24px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.error-boundary-card h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--text-strong);
+}
+
+.error-boundary-card p {
+  margin: 0;
+  color: var(--muted);
+}
+
+.error-boundary-message {
+  padding: 10px 12px;
+  border-left: 2px solid var(--red);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text) !important;
+  font-family: var(--mono-font);
+  font-size: 12px;
+  word-break: break-word;
+}
+
+.error-boundary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.error-boundary-actions button {
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--panel-raised);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.error-boundary-actions button:hover {
+  border-color: var(--muted);
+  background: var(--panel-hover);
+}
+
+.error-boundary-actions button.primary {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--accent-strong);
+}
+
+.error-boundary-actions button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.error-boundary-hint {
+  font-size: 11px;
+  color: var(--faint) !important;
+}
+
+.error-boundary-stack {
+  max-height: 240px;
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--muted);
+  font-family: var(--mono-font);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

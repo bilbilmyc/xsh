@@ -42,6 +42,9 @@ export const api = {
     invoke<void>("write_text_file", { targetPath, contents }),
   readTextFile: (sourcePath: string) =>
     invoke<string>("read_text_file", { sourcePath }),
+  reportFrontendError: (level: string, message: string, stack?: string) =>
+    invoke<void>("report_frontend_error", { level, message, stack }),
+  openLogDirectory: () => invoke<string>("open_log_directory"),
   listGroups: () => invoke<SessionGroup[]>("list_groups"),
   createGroup: (draft: SessionGroupDraft) =>
     invoke<SessionGroup>("create_group", { draft }),

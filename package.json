@@ -1,7 +1,7 @@
 {
   "name": "xsh",
   "private": true,
-  "version": "0.4.0",
+  "version": "0.5.0",
   "packageManager": "pnpm@11.10.0",
   "engines": {
     "node": ">=22",
@@ -11,7 +11,9 @@
     "dev": "pnpm --filter desktop exec tauri dev",
     "build": "pnpm --filter desktop run build",
     "tauri:build": "pnpm --filter desktop exec tauri build",
-    "check": "pnpm run build && pnpm test && cargo test --workspace",
+    "check": "node scripts/bump-version.mjs --check && pnpm run build && pnpm test && cargo test --workspace",
+    "version:set": "node scripts/bump-version.mjs",
+    "version:check": "node scripts/bump-version.mjs --check",
     "icons:macos": "node scripts/generate-macos-icon.mjs",
     "build:macos:personal": "bash scripts/build-macos-personal.sh",
     "build:windows": "powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1",

@@ -6,7 +6,6 @@ import {
   ArrowDownUp,
   Ellipsis,
   FolderOpen,
-  LayoutGrid,
   PanelLeftOpen,
   Settings2,
   Bot,
@@ -14,6 +13,7 @@ import {
   Columns2,
   Command,
   Copy,
+  History,
   Lock,
   Rows2,
   Minus,
@@ -31,10 +31,12 @@ import type { TransferFilter } from "./transfer-queue";
 import { writeClipboardText } from "./clipboard";
 import type { BatchCommandRun, BatchCommandTarget } from "./components/BatchCommandModal";
 import { ContextMenu } from "./components/ContextMenu";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { MenuBar, type MenuBarMenu } from "./components/MenuBar";
 import xshIcon from "./assets/xsh-icon.svg";
 import { AppToolbar, type ToolbarGroup } from "./components/AppToolbar";
 import { QuickConnect } from "./components/QuickConnect";
+import { ConnectionRoute } from "./components/ConnectionRoute";
 import { WelcomePanel } from "./components/WelcomePanel";
 import { WorkspaceStatusBar } from "./components/WorkspaceStatusBar";
 import { RightToolPanel, type SideTool } from "./components/RightToolPanel";
@@ -2037,6 +2039,7 @@ function App() {
         { label: "终端里使用 AI…", onClick: () => openGuide("ai") },
         { label: "首次启动介绍…", onClick: () => setOnboardingVisible(true) },
         { label: "检查更新…", separatorBefore: true, onClick: openUpdateSettings },
+        { label: "打开日志目录…", palette: "log 日志 诊断", onClick: () => { void api.openLogDirectory().catch((error) => setToast(String(error))); } },
         { label: "关于 xsh", onClick: () => setAboutVisible(true) },
       ],
     },
@@ -2064,15 +2067,15 @@ function App() {
           <img src={xshIcon} width="20" height="20" alt="" /><strong>XSH</strong>
         </span>
         <MenuBar menus={menuBarMenus} />
-        <QuickConnect sessions={sessions} onOpen={openSession} onCreate={address => { openSshSessionEditor(); setQuickConnectAddress(address); }} />
-        <button className="workbench-icon-button" aria-label="工作区操作面板" title={IS_MACOS ? "工作区操作面板 (⌘⇧K)" : "工作区操作面板 (Ctrl+Shift+K)"} onClick={() => setPaletteVisible(true)}><Search size={17} /></button>
+        <button className="workbench-icon-button workbench-palette-button" aria-label="工作区操作面板" title={IS_MACOS ? "工作区操作面板 (⌘⇧K)" : "工作区操作面板 (Ctrl+Shift+K)"} onClick={() => setPaletteVisible(true)}><Search size={16} /></button>
         <WindowControls />
       </header>
-      <div className="workbench-sessionbar" data-tauri-drag-region>
-        {!sidebarVisible && <button className="workbench-icon-button" onClick={toggleSidebar} aria-label="显示会话管理器" title="显示会话管理器"><PanelLeftOpen size={17} /></button>}
-        <div className="tab-bar workbench-tabs" data-tauri-drag-region>
+      <div className="workbench-commandbar">
+        {!sidebarVisible && <button className="workbench-icon-button" onClick={toggleSidebar}
+          aria-label="显示会话管理器" title="显示会话管理器"><PanelLeftOpen size={17} /></button>}
+        <QuickConnect sessions={sessions} onOpen={openSession} onCreate={address => { openSshSessionEditor(); setQuickConnectAddress(address); }} />
+        {tabs.length > 0 ? <div className="tab-bar workbench-tabs" data-tauri-drag-region>
           <div className="tabs-scroll" data-tauri-drag-region>
-            {!tabs.length && <span className="workbench-home" data-tauri-drag-region><LayoutGrid size={15} />工作台</span>}
             {tabs.map((tab) => (
               <button
                 key={tab.id}
@@ -2131,7 +2134,7 @@ function App() {
             ))}
             <button className="tab-new-button" onClick={openSshSessionEditor} title="新建会话标签" aria-label="新建会话标签"><Plus size={15} /></button>
           </div>
-          {!!tabs.length && <div className="pane-controls" aria-label="终端布局">
+          <div className="pane-controls" aria-label="终端布局">
             {paneLayout !== "single" && <>
               <select value={secondaryTabId ?? ""} onChange={e => setSecondaryTabId(e.target.value || null)} aria-label="选择分屏会话">
                 {tabs.filter(tab => tab.id !== activeTabId).map(tab => <option key={tab.id} value={tab.id}>{getTabLabel(tab)}</option>)}
@@ -2144,8 +2147,11 @@ function App() {
               const { right, bottom } = event.currentTarget.getBoundingClientRect();
               window.dispatchEvent(new CustomEvent("xsh:terminal-action", { detail: { kind: "tools", x: right, y: bottom + 4, opener: event.currentTarget } }));
             }}><Ellipsis size={17} /></button>}
-          </div>}
-        </div>
+          </div>
+        </div> : <div className="workbench-start-actions">
+          <button type="button" className="workbench-icon-button" onClick={openSshSessionEditor}><Plus size={15} aria-hidden="true" />新建会话</button>
+          <button type="button" className="workbench-icon-button" onClick={() => setWorkspaceManagerVisible(true)}><History size={15} aria-hidden="true" />恢复工作区</button>
+        </div>}
       </div>
 
       <div className={`workspace ${sidebarVisible ? "" : "sidebar-hidden"}`}>
@@ -2174,8 +2180,10 @@ function App() {
           onDeleteGroup={deleteGroup}
         />}
 
+        <ErrorBoundary area="workspace">
         <div className="terminal-column">
-        <section className="terminal-workspace" inert={sftpVisible && fileWorkspaceExpanded}>
+        <section className={`terminal-workspace${activeTab ? " has-connection-route" : ""}`} inert={sftpVisible && fileWorkspaceExpanded}>
+          {activeTab && <ConnectionRoute session={activeTab.session} state={activeTab.state} label={connectionStateLabel(activeTab.state)} />}
           <div
             ref={terminalStageRef}
             className={`terminal-stage ${paneLayout !== "single" ? `split-${paneLayout}` : ""}`}
@@ -2282,7 +2290,7 @@ function App() {
               />
             )}
             {!activeTab && (
-              <WelcomePanel sessions={sessions} onOpen={openSession} onCreate={openSshSessionEditor} onRestoreWorkspace={() => setWorkspaceManagerVisible(true)}
+              <WelcomePanel sessions={sessions} onOpen={openSession} onCreate={openSshSessionEditor}
                 onOpenGuide={openGuide} />
             )}
           </div>
@@ -2345,6 +2353,7 @@ function App() {
           </RightToolPanel>
         )}
         </div>
+        </ErrorBoundary>
         <AppToolbar groups={toolbarGroups} />
       </div>
 

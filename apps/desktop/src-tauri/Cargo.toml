@@ -29,6 +29,7 @@ tauri-plugin-dialog = "2.6.0"
 tokio.workspace = true
 tokio-tungstenite = "0.26"
 tracing.workspace = true
+tracing-subscriber = { workspace = true }
 uuid.workspace = true
 xsh-domain = { path = "../../../crates/xsh-domain" }
 xsh-security = { path = "../../../crates/xsh-security" }

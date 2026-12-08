@@ -1,4 +1,5 @@
 mod ai;
+mod logging;
 mod session_migration;
 mod sftp_auth;
 use session_migration::{MigrationExtras, MigrationPlan};
@@ -127,6 +128,61 @@ struct SshKeyDefaults {
 }
 
 type CommandResult<T> = Result<T, String>;
+
+/// Accept a diagnostics record from the webview.
+///
+/// The frontend cannot reach the log file directly and must not be given a
+/// general-purpose "write anywhere" primitive, so it reports errors through
+/// this narrow command instead. The message is redacted by the logging layer
+/// before it reaches disk, and an oversized payload is rejected rather than
+/// truncated, so a runaway error loop cannot fill the log.
+#[tauri::command]
+fn report_frontend_error(
+    level: String,
+    message: String,
+    stack: Option<String>,
+) -> CommandResult<()> {
+    let message = message.trim();
+    if message.is_empty() {
+        return Err("错误信息不能为空".into());
+    }
+    if message.len() + stack.as_deref().map(str::len).unwrap_or(0) > 8 * 1024 {
+        return Err("错误信息过大".into());
+    }
+    let stack = stack.unwrap_or_default();
+    match level.as_str() {
+        "panic" | "error" => tracing::error!(
+            origin = "frontend",
+            message = %message,
+            stack = %stack,
+            "webview error"
+        ),
+        "warn" => tracing::warn!(
+            origin = "frontend",
+            message = %message,
+            stack = %stack,
+            "webview error"
+        ),
+        _ => tracing::info!(
+            origin = "frontend",
+            message = %message,
+            stack = %stack,
+            "webview error"
+        ),
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_log_directory(app: AppHandle) -> CommandResult<PathBuf> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("无法定位应用数据目录：{error}"))?;
+    std::fs::create_dir_all(&data_dir).map_err(|error| format!("无法创建应用数据目录：{error}"))?;
+    open_local_path(data_dir.clone()).await?;
+    Ok(data_dir)
+}
 
 #[tauri::command]
 async fn write_text_file(target_path: PathBuf, contents: String) -> CommandResult<()> {
@@ -2461,7 +2517,15 @@ pub fn run() {
         .manage(updates::UpdateState::default())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
+            // Install the log subscriber before anything else so a failing
+            // database open or credential store below still leaves a trace.
+            logging::init(&data_dir);
             std::fs::create_dir_all(&data_dir)?;
+            tracing::info!(
+                data_dir = %data_dir.display(),
+                version = env!("CARGO_PKG_VERSION"),
+                "XSH starting"
+            );
             let database_path = data_dir.join("xsh.sqlite3");
             let repository = SessionRepository::open(&database_path)?;
             let credentials =
@@ -2528,6 +2592,8 @@ pub fn run() {
             ai::ai_complete,
             ai::ai_stream,
             ai::ai_cancel,
+            report_frontend_error,
+            open_log_directory,
             write_text_file,
             read_text_file,
             list_groups,

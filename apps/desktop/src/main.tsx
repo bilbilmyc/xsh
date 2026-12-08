@@ -1,8 +1,13 @@
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { installGlobalErrorHandlers, setTransporter } from "./frontend-diagnostics";
+import { api } from "./api";
 import { applyPreferences, loadPreferences } from "./preferences";
 import { IS_MACOS } from "./platform";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 
+setTransporter((level, message, stack) => api.reportFrontendError(level, message, stack));
+installGlobalErrorHandlers();
 applyPreferences(loadPreferences());
 
 // The window ships undecorated so Windows/Linux get the integrated custom
@@ -26,4 +31,6 @@ window.addEventListener(
   { passive: false, capture: true },
 );
 
-ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(<App />);
+ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+  <ErrorBoundary area="app"><App /></ErrorBoundary>,
+);

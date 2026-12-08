@@ -1,0 +1,4 @@
+[env]
+# Match CI: aws-lc-sys can use its bundled NASM objects on x86_64 Windows
+# when NASM is absent. An explicit environment setting still takes priority.
+AWS_LC_SYS_PREBUILT_NASM = "1"

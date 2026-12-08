@@ -769,7 +769,7 @@ export function SessionSidebar({
       onKeyDown={handleSidebarKeyDown}
     >
       <header className="host-library-header">
-        <h2>会话</h2>
+        <h2>会话目录</h2>
         <button type="button" className="host-create" aria-label="新建会话" onClick={onCreateSession}><Plus size={14} />新建</button>
         <button type="button" className="host-collapse" aria-label="从 SSH 配置导入" title="从 SSH 配置导入" onClick={onImportSshConfig}><FileInput size={16} /></button>
         {onCollapse && <button type="button" className="host-collapse" aria-label="收起会话侧栏" title="收起会话侧栏" onClick={onCollapse}><PanelLeftClose size={16} /></button>}

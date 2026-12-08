@@ -51,7 +51,8 @@ export function QuickCommandBar({
   onSend,
   onToast,
 }: QuickCommandBarProps) {
-  const [expanded, setExpanded] = useState(true);
+  const [expansion, setExpansion] = useState<boolean | null>(null);
+  const expanded = expansion ?? (targetName !== null || broadcastEnabled);
   const [editor, setEditor] = useState<EditorState>(null);
   const [error, setError] = useState<string | null>(null);
   const [sentItemId, setSentItemId] = useState<string | null>(null);
@@ -97,7 +98,7 @@ export function QuickCommandBar({
 
   useEffect(() => {
     if (!manageRequested) return;
-    setExpanded(true);
+    setExpansion(true);
     const availableSlot = nextEmptySlot();
     openEditor(availableSlot >= 0 ? availableSlot : items.findIndex((item) => item !== null));
   }, [manageRequested]);
@@ -274,7 +275,7 @@ export function QuickCommandBar({
         <button
           type="button"
           className="quick-command-collapse"
-          onClick={(event) => { event.stopPropagation(); setExpanded((value) => !value); }}
+          onClick={(event) => { event.stopPropagation(); setExpansion(!expanded); }}
           title={expanded ? "收起快捷命令栏" : "展开快捷命令栏"}
           aria-label={expanded ? `收起快捷命令（已保存 ${savedCount} 项）` : `展开快捷命令（已保存 ${savedCount} 项）`}
           aria-expanded={expanded}

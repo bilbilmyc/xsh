@@ -43,7 +43,7 @@ export function QuickConnect({ sessions, onOpen, onCreate }: QuickConnectProps) 
         aria-controls={open ? listId : undefined}
         aria-autocomplete="list"
         aria-activedescendant={open ? `${listId}-${selected}` : undefined}
-        placeholder="连接到主机…"
+        placeholder="主机地址或会话名称"
         value={value}
         spellCheck={false}
         onChange={(event) => { setValue(event.target.value); setSelected(0); setError(null); }}
@@ -56,7 +56,7 @@ export function QuickConnect({ sessions, onOpen, onCreate }: QuickConnectProps) 
           else if (event.key === "Escape") { event.preventDefault(); finish(); }
         }}
       />
-      <button type="button" className="quick-connect-submit" aria-label="连接或配置新主机" disabled={!query} onClick={submit}><ArrowRight size={14} /></button>
+      <button type="button" className="quick-connect-submit" aria-label="连接或配置新主机" title="连接或配置新主机" disabled={!query} onClick={submit}><ArrowRight size={15} aria-hidden="true" /></button>
       {open && (
         <div className="toolbar-address-suggestions" id={listId} role="listbox" aria-label="快速连接匹配结果">
           <div className="quick-connect-hint">已保存会话直接连接 · 新主机先配置登录方式</div>
@@ -65,13 +65,13 @@ export function QuickConnect({ sessions, onOpen, onCreate }: QuickConnectProps) 
               className={`toolbar-address-suggestion ${index === selected ? "selected" : ""}`}
               onMouseDown={(event) => event.preventDefault()} onMouseEnter={() => setSelected(index)} onClick={() => connectSaved(session)}>
               <span className="toolbar-address-name">{session.name}</span>
-              <span className="toolbar-address-host">{session.kind === "wsl" ? sessionEndpoint(session) : <>{session.kind === "remoteDesktop" ? "远程桌面" : "SSH"} · {session.host}:{session.port}</>}</span>
+              <span className="toolbar-address-host">{sessionEndpoint(session)}</span>
             </button>
           ))}
           <button type="button" role="option" tabIndex={-1} id={`${listId}-${matches.length}`} aria-selected={selected === matches.length}
             className={`toolbar-address-suggestion quick-connect-create ${selected === matches.length ? "selected" : ""}`}
             onMouseDown={(event) => event.preventDefault()} onMouseEnter={() => setSelected(matches.length)} onClick={create}>
-            <span>配置新主机</span><span className="toolbar-address-host">{value.trim()}</span>
+            <span>配置新主机</span><span className="toolbar-address-host" title={value.trim()}>{value.trim()}</span>
           </button>
           {error && <div className="quick-connect-error" role="alert">{error}</div>}
         </div>

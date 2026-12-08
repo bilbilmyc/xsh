@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState, type CSSProperties } from "react";
-import { ArrowUpRight, BookOpen, ChevronRight, History, Monitor, Plus, Search, SquareTerminal, X } from "lucide-react";
+import { BookOpen, Monitor, Plus, Search, SquareTerminal, X } from "lucide-react";
 import { loadRecentSessions, loadRecentlyOpenedSessions, type RecentSession } from "../recent-sessions";
 import type { SavedSession } from "../types";
 import type { BeginnerGuideTopic } from "./BeginnerGuide";
@@ -9,13 +9,13 @@ interface WelcomePanelProps {
   sessions: SavedSession[];
   onOpen: (session: SavedSession) => void;
   onCreate: () => void;
-  onRestoreWorkspace: () => void;
   recentSessions?: RecentSession[];
   recentVersion?: number;
   onOpenGuide?: (topic?: BeginnerGuideTopic) => void;
 }
 
 const PAGE_SIZE = 40;
+type SessionView = "recent" | "favorites" | "all";
 
 function sessionDetails(session: SavedSession) {
   if (session.kind === "wsl") {
@@ -29,17 +29,17 @@ function sessionDetails(session: SavedSession) {
   const host = desktop?.targetHost || session.host;
   const port = desktop ? desktop.targetPort ?? (desktop.kind === "vnc" ? 5900 : 3389) : session.port;
   const address = host.includes(":") && !host.startsWith("[") ? `[${host}]:${port}` : `${host}:${port}`;
-  const protocol = desktop ? desktop.kind.toUpperCase() : "SSH";
+  const protocol = desktop ? desktop.kind.toUpperCase() : session.kind.toUpperCase();
   const user = desktop ? desktop.username : session.username;
   const search = [session.name, address, user, protocol, ...session.tags].join(" ").toLowerCase();
   return { session, address, protocol, user, search };
 }
 
 export function WelcomePanel({
-  sessions, onOpen, onCreate, onRestoreWorkspace, recentSessions, recentVersion = 0, onOpenGuide,
+  sessions, onOpen, onCreate, recentSessions, recentVersion = 0, onOpenGuide,
 }: WelcomePanelProps) {
   const [query, setQuery] = useState("");
-  const [view, setView] = useState<"recent" | "all">("recent");
+  const [view, setView] = useState<SessionView | null>(null);
   const [limit, setLimit] = useState(PAGE_SIZE);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
@@ -54,39 +54,32 @@ export function WelcomePanel({
   }, [catalog, recentSessions, recentVersion]);
 
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const showRecent = view === "recent" && recent.rows.length > 0 && !terms.length;
-  const rows = terms.length ? catalog.filter(({ search }) => terms.every((term) => search.includes(term))) : showRecent ? recent.rows : catalog;
+  const favorites = catalog.filter(({ session }) => session.favorite);
+  const selectedView = terms.length ? "all" : view ?? (recent.rows.length ? "recent" : favorites.length ? "favorites" : "all");
+  const rows = terms.length ? catalog.filter(({ search }) => terms.every((term) => search.includes(term)))
+    : selectedView === "favorites" ? favorites : selectedView === "recent" ? recent.rows : catalog;
+  const views = [
+    { key: "recent", label: recent.label, count: recent.rows.length },
+    { key: "favorites", label: "收藏", count: favorites.length },
+    { key: "all", label: "全部会话", count: catalog.length },
+  ] as const;
+  const selectView = (next: SessionView) => { setQuery(""); setView(next); setLimit(PAGE_SIZE); };
   const newSessionButton = <button type="button" className="welcome-action welcome-action-primary" onClick={onCreate}><Plus size={15} />新建会话</button>;
 
   return (
     <section className="xsh-welcome" aria-labelledby="welcome-title">
       <header className="welcome-heading">
-        <h1 id="welcome-title">打开会话</h1>
-        <div className="welcome-actions">
-          <button type="button" className="welcome-action" onClick={onRestoreWorkspace}><History size={15} />恢复工作区</button>
-          {catalog.length > 0 && newSessionButton}
-        </div>
-      </header>
-
-      {!catalog.length ? (
-        <div className="welcome-empty">
-          <div className="welcome-empty-mark" aria-hidden="true"><SquareTerminal size={29} strokeWidth={1.5} /></div>
-          <h2>还没有保存的会话</h2>
-          <p>添加主机地址和登录方式，即可在这里打开连接。</p>
-          {newSessionButton}
-        </div>
-      ) : (
-        <div className="welcome-library">
-          <div className="welcome-controls">
-            {recent.rows.length > 0 ? <div className="welcome-views" role="group" aria-label="会话范围">
-              <button type="button" aria-pressed={!showRecent} onClick={() => { setView("all"); setLimit(PAGE_SIZE); }}>全部会话<span>{catalog.length}</span></button>
-              <button type="button" aria-pressed={showRecent} onClick={() => { setView("recent"); setQuery(""); setLimit(PAGE_SIZE); }}>
-                {recent.label}<span>{recent.rows.length}</span>
-              </button>
-            </div> : <span className="welcome-count">{catalog.length} 个已保存会话</span>}
+        <h1 id="welcome-title">会话</h1>
+        {catalog.length > 0 && <>
+            <div className="welcome-views" role="group" aria-label="会话范围">
+              {views.map(({ key, label, count }) => <button key={key} type="button"
+                aria-pressed={selectedView === key} onClick={() => selectView(key)}>
+                {label}<span>{count}</span>
+              </button>)}
+            </div>
             <div className="welcome-search">
               <Search aria-hidden="true" size={15} />
-              <input ref={inputRef} aria-label="搜索已保存会话" placeholder="搜索名称、地址或标签" value={query}
+              <input ref={inputRef} aria-label="搜索全部已保存会话" placeholder="搜索全部会话" value={query}
                 onChange={(event) => { setQuery(event.target.value); setLimit(PAGE_SIZE); }}
                 onKeyDown={(event) => {
                   if (event.nativeEvent.isComposing) return;
@@ -96,10 +89,25 @@ export function WelcomePanel({
                 }} />
               {query && <button type="button" aria-label="清除会话搜索" onClick={() => { setQuery(""); inputRef.current?.focus(); }}><X size={13} /></button>}
             </div>
-          </div>
+        </>}
+        {onOpenGuide && <button type="button" className="welcome-guide" onClick={() => onOpenGuide()} title="使用指南" aria-label="使用指南">
+          <BookOpen size={15} aria-hidden="true" />
+        </button>}
+      </header>
+      {!catalog.length ? (
+        <div className="welcome-empty">
+          <SquareTerminal size={22} strokeWidth={1.5} aria-hidden="true" />
+          <h2>还没有保存的会话</h2>
+          <p>添加主机地址和登录方式，即可打开连接。</p>
+          {newSessionButton}
+        </div>
+      ) : (
           <div className="welcome-scroll">
             {rows.length ? <>
-              <ul ref={listRef} className="welcome-hosts" aria-label={showRecent ? recent.label : "已保存的会话"}
+              <div className="welcome-columns" aria-hidden="true">
+                <span>会话名称</span><span>主机地址</span><span>协议</span><span>{selectedView === "recent" ? recent.label : "标签"}</span>
+              </div>
+              <ul ref={listRef} className="welcome-hosts" aria-label={views.find(({ key }) => key === selectedView)?.label}
                 onKeyDown={(event) => {
                   if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
                   const current = (event.target as HTMLElement).closest("li");
@@ -117,25 +125,23 @@ export function WelcomePanel({
                     <button type="button" className="welcome-host" onClick={() => onOpen(session)}
                       style={session.color ? { "--host-color": session.color } as CSSProperties : undefined}
                       title={`打开 ${session.name} · ${address}`}>
-                      <span className="welcome-protocol-icon"><Icon size={17} aria-hidden="true" /></span>
-                      <span className="welcome-host-name"><strong>{session.name}</strong><small>{protocol}{user && ` · ${user}`}</small></span>
-                      <span className="welcome-address">{address}</span>
+                      <span className="welcome-host-name"><Icon size={15} aria-hidden="true" /><strong>{session.name}</strong></span>
+                      <span className="welcome-address" title={user ? `${user}@${address}` : address}>{user ? `${user}@${address}` : address}</span>
+                      <span className="welcome-protocol">{protocol}</span>
                       <span className="welcome-host-detail">
-                        {showRecent && lastUsed ? <time dateTime={lastUsed}>{formatRecentTime(lastUsed)}</time> : session.tags.slice(0, 2).map(tag => <span key={tag}>{tag}</span>)}
+                        {selectedView === "recent" && lastUsed ? <time dateTime={lastUsed}>{formatRecentTime(lastUsed)}</time> : session.tags.slice(0, 2).map(tag => <span key={tag}>{tag}</span>)}
                       </span>
-                      <ChevronRight className="welcome-open" size={15} aria-hidden="true" />
                     </button>
                   </li>;
                 })}
               </ul>
               {rows.length > limit && <button type="button" className="welcome-more" onClick={() => setLimit(limit + PAGE_SIZE)}>显示更多会话</button>}
-            </> : <p className="welcome-no-match" role="status">没有匹配的会话</p>}
+            </> : <div className="welcome-no-match">
+              <p role="status">{terms.length ? "没有匹配的会话" : selectedView === "favorites" ? "还没有收藏的会话" : "还没有最近连接"}</p>
+              {!terms.length && <button type="button" className="welcome-action" onClick={() => selectView("all")}>浏览全部会话</button>}
+            </div>}
           </div>
-        </div>
       )}
-      {onOpenGuide && <footer className="welcome-footer"><button type="button" onClick={() => onOpenGuide()}>
-        <BookOpen size={14} />使用指南<ArrowUpRight size={12} />
-      </button></footer>}
     </section>
   );
 }

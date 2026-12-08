@@ -803,7 +803,6 @@ export function SessionEditor({
                 </label>
               )}
               <label className="field field-span-2"><span>会话名称</span><input value={name} onChange={(e) => setName(e.target.value)} placeholder={isWsl ? distribution || "发行版名称" : isRemoteDesktop ? "机房工作站桌面" : "生产环境 API"} autoFocus /></label>
-              <label className="field field-span-2"><span>所属目录</span><select value={groupId} onChange={(e) => setGroupId(e.target.value)}><option value="">未分类</option>{groups.map((group) => <option value={group.id} key={group.id}>{group.name}</option>)}</select></label>
               {isWsl && <>
                 <div className="field field-span-2">
                   <label className="field"><span>WSL 发行版</span>
@@ -823,9 +822,9 @@ export function SessionEditor({
                 <label className="field"><span>Linux 用户（可选）</span><input value={linuxUser} onChange={event => setLinuxUser(event.target.value)} placeholder="发行版默认用户" /></label>
                 <label className="field"><span>起始目录（可选）</span><input value={initialDirectory} onChange={event => setInitialDirectory(event.target.value)} placeholder="~" spellCheck={false} /></label>
               </>}
-              {isFileSession && !isFtp && <>
+              {(kind === "ssh" || (isFileSession && !isFtp)) && <>
                 <label className="field field-span-2"><span>主机</span><input value={host} onChange={(e) => setHost(e.target.value)} placeholder="server.example.com" /></label>
-                <label className="field"><span>端口</span><input type="text" inputMode="numeric" pattern="[0-9]*" value={port} onChange={(e) => setPort(e.target.value.replace(/[^0-9]/g, ""))} placeholder="22" aria-label="SFTP 端口" /></label>
+                <label className="field"><span>端口</span><input type="text" inputMode="numeric" pattern="[0-9]*" value={port} onChange={(e) => setPort(e.target.value.replace(/[^0-9]/g, ""))} placeholder="22" aria-label={kind === "ssh" ? "SSH 端口" : "SFTP 端口"} /></label>
                 <label className="field"><span>用户名</span><input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="deploy" /></label>
               </>}
               {isFtp && <>
@@ -834,6 +833,7 @@ export function SessionEditor({
                 <label className="field"><span>用户名</span><input value={username} onChange={(e) => setUsername(e.target.value)} placeholder={ftpAnonymous ? "anonymous" : "ftpuser"} disabled={ftpAnonymous} /></label>
                 <label className="check-row field-span-2"><span><input type="checkbox" checked={ftpAnonymous} onChange={(e) => setFtpAnonymous(e.target.checked)} />匿名登录（以 anonymous 用户访问公共服务器）</span></label>
               </>}
+              <label className="field field-span-2"><span>所属目录</span><select value={groupId} onChange={(e) => setGroupId(e.target.value)}><option value="">未分类</option>{groups.map((group) => <option value={group.id} key={group.id}>{group.name}</option>)}</select></label>
             </div>
           </div>
 
@@ -851,9 +851,6 @@ export function SessionEditor({
             </div>
           )}
 
-          {usesSshTransport && proxyJumpSection}
-          {kind === "ssh" && remoteDesktopSection}
-
           {usesSshTransport && (
           <div className="form-section">
             <div className="section-heading"><KeyRound size={15} />{isRemoteDesktop ? "SSH 服务器认证（加密通道）" : "目标主机认证"}</div>
@@ -862,6 +859,9 @@ export function SessionEditor({
             {authType === "keyboardInteractive" ? <p className="field-help">连接时按服务器提示输入密码或验证码。</p> : authType === "password" ? <label className="field"><span>密码 {passwordSaved && <em className="credential-saved-badge">•••••••• 已保存</em>}</span><input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder={passwordSaved ? "留空保持已保存的密码" : "请输入 SSH 密码"} autoComplete="new-password" /></label> : authType === "agent" ? <label className="field"><span>Agent 身份（可选）</span><select value={agentFingerprint} onChange={(e) => setAgentFingerprint(e.target.value)}>{agentOptions(agentKeys, agentFingerprint)}</select><small className="field-help">{agentLoading ? "正在读取本机 SSH Agent…" : agentKeys.length ? `已发现 ${agentKeys.length} 个 Agent 身份` : "未发现身份；保存后连接时会再次检测"}<button type="button" className="link-button" onClick={() => void refreshAgentKeys()}>刷新</button></small></label> : <div className="form-grid"><label className="field field-span-2"><span>私钥文件</span><div className="input-action-row"><input value={privateKeyPath} onChange={(e) => setPrivateKeyPath(e.target.value)} placeholder="~/.ssh/id_ed25519" /><button type="button" className="secondary-button" onClick={() => void choosePrivateKey()}>选择私钥</button></div><div className="private-key-actions"><button type="button" className="link-button private-key-directory-button" onClick={() => void openSshDirectory()}><FolderOpen size={13} />打开 ~/.ssh</button>{sshKeyDefaults?.defaultKeyPath && <button type="button" className="link-button" onClick={() => useDefaultPrivateKey()}>使用默认密钥</button>}</div><small className="field-help">选择器会默认打开 ~/.ssh，不需要在 Finder 中显示隐藏目录。</small></label>{certificateField(false)}<label className="field field-span-2"><span>Key Passphrase（没有则留空） {passphraseSaved && <em className="credential-saved-badge">•••••••• 已保存</em>}</span><input type="password" value={passphrase} onChange={(e) => setPassphrase(e.target.value)} placeholder={passphraseSaved ? "留空保持已保存的 Passphrase" : "没有则留空"} autoComplete="new-password" /></label></div>}
           </div>
           )}
+
+          {usesSshTransport && proxyJumpSection}
+          {kind === "ssh" && remoteDesktopSection}
 
 
           {isFtp && !ftpAnonymous && (
