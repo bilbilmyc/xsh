@@ -31,6 +31,12 @@ pnpm run build:macos:personal   # macOS
 pnpm run build:windows          # Windows
 ```
 
+## 发布
+
+将版本号和对应的更新记录提交到 `main`。等同一提交的 **CI** 和 **Build desktop artifacts** 都通过后，在该提交上推送与应用版本一致的 `vX.Y.Z` 标签。**Publish desktop release** 会下载该提交已验证的六组产物，校验摘要和十个安装包，再发布到 GitHub Releases。
+
+可以在 Actions 手动运行 **Publish desktop release** 检查取包和校验流程。手动运行只做检查，公开发布由标签推送触发。如果原构建的产物已过期，可以重跑该提交的原构建，再重跑发布。
+
 ## 提交规范
 
 提交信息建议使用 Conventional Commits：

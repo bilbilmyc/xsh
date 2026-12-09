@@ -1,0 +1,75 @@
+name: Publish desktop release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    name: Reuse verified desktop installers
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Identify the release version
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/bump-version.mjs --check
+          version="$(node -p 'require("./apps/desktop/src-tauri/tauri.conf.json").version')"
+          tag="v$version"
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            printf 'Tag %s does not match app version %s\n' "$GITHUB_REF_NAME" "$version" >&2
+            exit 1
+          fi
+          node scripts/release-notes.mjs "$tag" release-notes.md
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Find verified build for this commit
+        id: build
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/release-artifacts.mjs resolve "$(git rev-parse HEAD)"
+
+      - name: Download the verified artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.build.outputs.build_run_id }}
+          artifact-ids: ${{ steps.build.outputs.artifact_ids }}
+          path: release-assets
+          digest-mismatch: error
+
+      - name: Check installers for every supported architecture
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: node scripts/release-artifacts.mjs verify release-assets "$RELEASE_VERSION"
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: XSH ${{ github.ref_name }}
+          body_path: release-notes.md
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/xsh-macos-*/*.dmg
+            release-assets/xsh-windows-*/nsis/*.exe
+            release-assets/xsh-windows-*/msi/*.msi
+            release-assets/xsh-linux-*/deb/*.deb
+            release-assets/xsh-linux-*/rpm/*.rpm

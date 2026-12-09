@@ -1,0 +1,42 @@
+name: Cache Rust and native RDP
+description: Restore Cargo dependencies and the compiled native RDP library
+inputs:
+  runner:
+    description: GitHub runner image label
+    required: true
+  profile:
+    description: Build profile and feature set, such as release or test-peer
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Cache Cargo dependencies
+      uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      with:
+        prefix-key: xsh-cargo-${{ inputs.profile }}
+        key: ${{ inputs.runner }}-${{ runner.arch }}
+        cache-bin: false
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+
+    - name: Configure native RDP cache
+      id: native
+      shell: bash
+      env:
+        NATIVE_CACHE: ${{ runner.temp }}/xsh-rdp-native
+      run: |
+        printf 'XSH_RDP_NATIVE_CACHE=%s\n' "$NATIVE_CACHE" >> "$GITHUB_ENV"
+        printf 'image=%s\n' "${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+        # Keep using the library when only the local workspace version changes.
+        node --input-type=module - <<'NODE' >> "$GITHUB_OUTPUT"
+        import { createHash } from "node:crypto";
+        import { readFileSync } from "node:fs";
+        const lock = readFileSync("Cargo.lock", "utf8").replaceAll("\r\n", "\n")
+          .replace(/^(name = "(?:desktop|xsh-[^"]+)")\nversion = "[^"]+"\n(?!source = )/gm, "$1\n");
+        console.log(`lock=${createHash("sha256").update(lock).digest("hex")}`);
+        NODE
+
+    - name: Cache compiled native RDP
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/xsh-rdp-native
+        key: xsh-rdp-v1-${{ inputs.runner }}-${{ runner.arch }}-${{ inputs.profile }}-${{ steps.native.outputs.image }}-${{ steps.native.outputs.lock }}-${{ hashFiles('.cargo/config.toml', 'crates/xsh-rdp/build.rs', 'crates/xsh-rdp/native/**', 'crates/xsh-rdp/vendor/**') }}
