@@ -590,10 +590,14 @@ mod tests {
             .await
             .unwrap();
         let mut remaining = Vec::new();
-        tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut remaining))
-            .await
-            .unwrap()
-            .unwrap();
+        let closed =
+            tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut remaining))
+                .await
+                .unwrap();
+        if let Err(error) = closed {
+            // Windows can reset the socket when FreeRDP cancels the handshake.
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        }
     }
 
     #[test]
