@@ -89,6 +89,18 @@ async fn chunks_merge_with_preserved_bytes_limit_and_eof() {
     assert_eq!(flow.acknowledge(expected.len() as u64), expected.len());
 }
 
+#[test]
+fn native_output_drains_after_the_relay_closes() {
+    let bytes = vec![b'x'; TERMINAL_OUTPUT_CHUNK_BYTES * 2 + 1];
+    let mut output = io::Cursor::new(&bytes);
+    let (chunks, relay) = mpsc::channel(1);
+    drop(relay);
+
+    read_output(&mut output, chunks).unwrap();
+
+    assert_eq!(output.position(), bytes.len() as u64);
+}
+
 #[tokio::test]
 #[ignore = "measures output event sizes from one real installed WSL distribution"]
 async fn installed_distribution_output_chunk_sizes() {

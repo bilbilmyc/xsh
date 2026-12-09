@@ -90,6 +90,7 @@ jobs:
           exit 0
 
       - name: Test Rust workspace
+        timeout-minutes: 30
         run: cargo test --workspace --features xsh-rdp/test-peer
 
       - name: Check Tauri backend

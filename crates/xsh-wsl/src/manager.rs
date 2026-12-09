@@ -191,18 +191,26 @@ impl WslManager {
             move || process.wait()
         });
         tokio::spawn(async move {
-            // Closing a tab/renderer must work even when its pipe writer
-            // or the read side's output credit is blocked.
             let status = tokio::select! {
-                status=&mut wait => status,
-                _=cancelled(&mut stopped) => {flow.close(); process.terminate(); wait.await},
-                _=events.closed()=>{flow.close(); process.terminate(); wait.await},
+                status = &mut wait => Some(status),
+                _ = cancelled(&mut stopped) => None,
+                _ = events.closed() => None,
             };
+            if status.is_none() {
+                flow.close();
+                process.terminate();
+            }
+            // Windows can wait for pending console I/O before signaling the
+            // terminated process. Close ConPTY with the reader still draining.
             let _ = spawn_blocking(move || {
                 let console = console.lock().unwrap().take();
                 drop(console);
             })
             .await;
+            let status = match status {
+                Some(status) => status,
+                None => wait.await,
+            };
             let output_result = reader.await;
             let _ = relay.await;
             // All output (including bytes still in ConPTY when the child
@@ -308,8 +316,10 @@ fn read_output(mut output: impl Read, chunks: mpsc::Sender<Vec<u8>>) -> Result<(
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
             other => other.context("读取 WSL 终端失败")?,
         };
-        if chunks.blocking_send(buf[..count].to_vec()).is_err() {
-            break;
+        // Older Windows versions can block in ClosePseudoConsole while
+        // ConPTY still has output to write. Drain it even after the relay stops.
+        if !chunks.is_closed() {
+            let _ = chunks.blocking_send(buf[..count].to_vec());
         }
     }
     Ok(())
