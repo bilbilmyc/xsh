@@ -1,6 +1,6 @@
 import type { AuthChallenge } from "../types";
 import { AuthChallengeForm } from "./AuthChallengeForm";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Channel } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -34,7 +34,7 @@ import { ContextMenu } from "./ContextMenu";
 import { SftpSyncModal } from "./SftpSyncModal";
 import { TransferPlanModal } from "./TransferPlanModal";
 import { TransferConflictModal } from "./TransferConflictModal";
-import { planTransferBatch, transferParent, type ConflictChoice, type ConflictPolicy, type PlannedTransfer, type TransferConflict, type TransferDraft } from "../transfer-plan";
+import { planTransferBatch, refreshTransferSources, transferParent, type ConflictChoice, type ConflictPolicy, type PlannedTransfer, type TransferConflict, type TransferDraft } from "../transfer-plan";
 import { TransferCard, TransferFilters } from "./TransferCard";
 import { hostKeyEndpointLabel } from "../host-key";
 import { confirmDialog, hostKeyDialog, promptDialog } from "./DialogHost";
@@ -98,6 +98,8 @@ export function SftpPanel({ session, terminalConnectionId, globalTransferConcurr
   const [entries, setEntries] = useState<RemoteEntry[]>([]);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [history, setHistory] = useState<DirectoryHistory>({ paths: [], index: -1 });
+  const directoryOptions = useRef<HTMLDetailsElement>(null);
+  const breadcrumbNav = useRef<HTMLElement>(null);
   const addressInput = useRef<HTMLInputElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const [filterQuery, setFilterQuery] = useState("");
@@ -117,6 +119,10 @@ export function SftpPanel({ session, terminalConnectionId, globalTransferConcurr
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
   const dualPane = expanded;
+  useLayoutEffect(() => {
+    const nav = breadcrumbNav.current;
+    if (nav) nav.scrollLeft = nav.scrollWidth;
+  }, [path, dualPane]);
   const [followTerminal, setFollowTerminal] = useState(false);
   const appliedLocationRef = useRef<string | null>(null);
   const commitWorkspace = (change: (current: DirectoryWorkspace) => DirectoryWorkspace) => {
@@ -600,17 +606,9 @@ export function SftpPanel({ session, terminalConnectionId, globalTransferConcurr
     let submitted = false;
     try {
       assertConnected();
-      let fixedDraft = { ...draft, destination };
-      const sources: RemoteEntry[] = [];
-      for (const source of draft.sources) {
-        const current = draft.direction === "upload"
-          ? await api.localFileInfo(source.path)
-          : await api.sftpStat(draft.connectionId, source.path);
-        assertConnected();
-        if (!current || (current.fileType !== source.fileType && !(source.fileType === "symlink" && current.fileType === "file"))) throw new Error(`来源已变化，请重新选择：${source.path}`);
-        sources.push({ ...current, fileType: source.fileType, name: source.name, path: source.path });
-      }
-      fixedDraft = { ...fixedDraft, sources };
+      const sources = await refreshTransferSources(draft.sources, draft.direction === "upload"
+        ? api.localFileInfo : (path) => api.sftpStat(draft.connectionId, path), assertConnected);
+      let fixedDraft = { ...draft, destination, sources };
       const remoteEntries = new Map<string, RemoteEntry>();
       const loadedRemoteDirectories = new Set<string>();
       const missingRemotePaths = new Set<string>();
@@ -878,8 +876,60 @@ export function SftpPanel({ session, terminalConnectionId, globalTransferConcurr
     }
   };
 
+  const focusAddress = () => {
+    if (directoryOptions.current) directoryOptions.current.open = true;
+    addressInput.current?.focus();
+    addressInput.current?.select();
+  };
+  const chooseDownloadDirectory = async () => {
+    try {
+      const directory = await open({ title: "选择本地下载目录", directory: true, multiple: false, defaultPath: workspace.localDirectory || undefined });
+      if (typeof directory === "string") commitWorkspace((current) => ({ ...current, localDirectory: directory }));
+    } catch (caught) {
+      setError(String(caught));
+    }
+  };
+  const protocol = session.kind === "ftp" ? "FTP" : "SFTP";
+  const connectionState = connectionId ? "connected" : connectionError ? "failed" : "connecting";
+  const connectionLabel = {
+    connected: dualPane ? "文件已连接" : "已连接",
+    failed: dualPane ? "文件未连接" : "未连接",
+    connecting: dualPane ? "正在连接文件服务…" : "正在连接…",
+  }[connectionState];
+  const pathNavigation = (
+    <div className="sftp-locbar-path">
+      <span className="sftp-locbar-path-nav">
+        <button type="button" disabled={!connectionId || loading || history.index <= 0} onClick={() => moveInHistory(-1)} title="后退 (Alt+←)" aria-label="后退到上一目录"><ArrowLeft size={14} /></button>
+        <button type="button" disabled={!connectionId || loading || history.index >= history.paths.length - 1} onClick={() => moveInHistory(1)} title="前进 (Alt+→)" aria-label="前进到下一目录"><ArrowRight size={14} /></button>
+        <button type="button" disabled={!connectionId || loading || path === "/"} onClick={() => connectionId && void load(connectionId, parentPath())} title="上级目录" aria-label="上级目录"><ArrowUp size={14} /></button>
+        <button type="button" disabled={!connectionId || loading} onClick={() => connectionId && void load(connectionId, session.initialDirectory ?? ".")} title="初始目录" aria-label="初始目录"><Home size={14} /></button>
+      </span>
+      <form className="remote-path" onSubmit={(event) => { event.preventDefault(); if (connectionId && !loading && pathInput.trim()) void load(connectionId, pathInput.trim()); }}>
+        <input ref={addressInput} value={pathInput} onChange={(event) => setPathInput(event.target.value)} aria-label="远程路径" title="输入远程路径 (Ctrl / ⌘ + L)" placeholder="输入路径并按 Enter" spellCheck={false} />
+      </form>
+    </div>
+  );
+  const directoryTools = (
+    <div className="sftp-directory-tools">
+      <button type="button" aria-label="收藏当前目录" aria-pressed={workspace.bookmarks.includes(path)} disabled={!connectionId || loading} onClick={() => commitWorkspace((current) => toggleDirectoryBookmark(current, path))}><Star size={12} fill={workspace.bookmarks.includes(path) ? "currentColor" : "none"} /></button>
+      <select aria-label="目录书签与最近访问" value="" disabled={!connectionId || loading} onChange={(event) => { if (connectionId && event.target.value) { setFollowTerminal(false); void load(connectionId, event.target.value); } }}>
+        <option value="">书签与最近目录</option><optgroup label="书签">{workspace.bookmarks.map((item) => <option key={item} value={item}>{item}</option>)}</optgroup><optgroup label="最近访问">{workspace.recent.map((item) => <option key={item} value={item}>{item}</option>)}</optgroup>
+      </select>
+      <button type="button" title={terminalDirectory ? `跟随 Shell 已报告的目录：${terminalDirectory}` : "需要 Shell 报告真实目录，可先启用 Shell 集成"} aria-pressed={followTerminal} disabled={!connectionId || !terminalDirectory} onClick={() => setFollowTerminal((value) => !value)}>跟随终端</button>
+      <button type="button" title="在当前终端切换目录（Bash / Zsh），执行前需确认" aria-label="在此目录打开终端" disabled={!connectionId || !onOpenTerminalDirectory || loading} onClick={() => onOpenTerminalDirectory?.(path)}><TerminalSquare size={13} /></button>
+    </div>
+  );
+
   return (
-    <aside className="sftp-panel sftp-workspace" aria-label="远程文件">
+    <aside className={`sftp-panel sftp-workspace${dualPane ? "" : " sftp-docked"}`} aria-label="远程文件"
+      onKeyDown={(event) => {
+        if (dualPane || event.defaultPrevented || event.nativeEvent.isComposing || event.altKey || event.shiftKey) return;
+        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "l" && !(event.target as Element).closest('[role="dialog"],[role="alertdialog"],[role="menu"]')) {
+          event.preventDefault();
+          event.stopPropagation();
+          focusAddress();
+        }
+      }}>
       {authChallenge && <div className="auth-challenge" role="dialog" aria-modal="true" aria-label="SFTP 认证">
         <AuthChallengeForm key={authChallenge.challengeId} challenge={authChallenge} onAnswer={async (answers) => {
           await api.respondSftpAuth(authChallenge.challengeId, answers);
@@ -890,7 +940,10 @@ export function SftpPanel({ session, terminalConnectionId, globalTransferConcurr
         }} />
       </div>}
       <header className="sftp-header">
-        <div><strong>{session.kind === "ftp" ? "FTP" : "SFTP"}</strong><span>{session.name}</span><span className="sftp-connection-state" data-state={connectionId ? "connected" : connectionError ? "failed" : "connecting"}>{connectionId ? "文件已连接" : connectionError ? "文件未连接" : "正在连接文件服务…"}</span></div>
+        <div>{dualPane ? <strong>{protocol}</strong> : <h2>远程文件</h2>}
+          <span className="sftp-session-name" title={session.name}>{!dualPane && `${protocol} / `}{session.name}</span>
+          <span className="sftp-connection-state" data-state={connectionState}>{connectionLabel}</span>
+        </div>
         <button className="icon-button" onClick={onClose} aria-label="关闭文件面板"><X size={16} /></button>
       </header>
       {session.kind === "ftp" && (
@@ -898,6 +951,22 @@ export function SftpPanel({ session, terminalConnectionId, globalTransferConcurr
           此连接使用明文 FTP，凭据与文件内容在网络上可被窃听。请仅在信任的网络中使用。
         </div>
       )}
+      {!dualPane && <div className="sftp-location sftp-docked-location">
+        <nav ref={breadcrumbNav} className="sftp-breadcrumbs" aria-label="远程目录导航">{breadcrumbs.map((crumb, index) => <span key={crumb.path}>
+          {index > 0 && <ChevronRight size={11} />}<button type="button" disabled={!connectionId || loading} aria-current={index === breadcrumbs.length - 1 ? "location" : undefined} title={crumb.path} onClick={() => connectionId && void load(connectionId, crumb.path)}>{crumb.label}</button>
+        </span>)}</nav>
+        <details className="sftp-directory-options" ref={directoryOptions} onKeyDown={(event) => {
+          if (event.key !== "Escape" || !event.currentTarget.open) return;
+          event.preventDefault();
+          event.stopPropagation();
+          event.currentTarget.open = false;
+          event.currentTarget.querySelector("summary")?.focus();
+        }}>
+          <summary>目录选项<ChevronDown size={12} aria-hidden="true" /></summary>
+          {pathNavigation}
+          {directoryTools}
+        </details>
+      </div>}
       <div className="sftp-toolbar sftp-primary-actions">
         <button className="sftp-upload-button" onClick={() => void upload()} disabled={!connectionId || loading} title={`上传到 ${path}`}>
           <ArrowUpFromLine size={14} />上传文件
@@ -920,61 +989,14 @@ export function SftpPanel({ session, terminalConnectionId, globalTransferConcurr
         <button className="sftp-refresh-button" disabled={loading} onClick={() => connectionId ? void load(connectionId, path) : setConnectionAttempt((value) => value + 1)} title={connectionId ? "刷新远程目录" : "重新连接文件服务"} aria-label={connectionId ? "刷新远程目录" : "重连文件服务"}><RefreshCw size={14} /></button>
         <button className="sftp-layout-button" aria-label="切换本地远程双栏" aria-pressed={dualPane} title={dualPane ? "收起文件工作区" : "展开文件工作区"} onClick={() => onExpandedChange?.(!dualPane)}><Columns2 size={14} /></button>
       </div>
-      {!dualPane && (
-      <div className="sftp-location">
-        <div className="sftp-path-row">
-          <button type="button" disabled={!connectionId || loading || history.index <= 0} onClick={() => moveInHistory(-1)} title="后退 (Alt+←)" aria-label="后退到上一目录"><ArrowLeft size={14} /></button>
-          <button type="button" disabled={!connectionId || loading || history.index >= history.paths.length - 1} onClick={() => moveInHistory(1)} title="前进 (Alt+→)" aria-label="前进到下一目录"><ArrowRight size={14} /></button>
-          <button type="button" disabled={!connectionId || loading || path === "/"} onClick={() => connectionId && void load(connectionId, parentPath())} title="上级目录" aria-label="上级目录"><ArrowUp size={14} /></button>
-          <button type="button" disabled={!connectionId || loading} onClick={() => connectionId && void load(connectionId, session.initialDirectory ?? ".")} title="初始目录" aria-label="初始目录"><Home size={14} /></button>
-          <form className="remote-path" onSubmit={(event) => { event.preventDefault(); if (connectionId && !loading && pathInput.trim()) void load(connectionId, pathInput.trim()); }}>
-            <input ref={addressInput} value={pathInput} onChange={(event) => setPathInput(event.target.value)} aria-label="远程路径" title="输入远程路径 (Ctrl / ⌘ + L)" placeholder="输入路径并按 Enter" spellCheck={false} />
-          </form>
-        </div>
-        <nav className="sftp-breadcrumbs" aria-label="远程目录导航">{breadcrumbs.map((crumb, index) => <span key={crumb.path}>
-          {index > 0 && <ChevronRight size={11} />}<button type="button" disabled={!connectionId || loading} aria-current={index === breadcrumbs.length - 1 ? "location" : undefined} title={crumb.path} onClick={() => connectionId && void load(connectionId, crumb.path)}>{crumb.label}</button>
-        </span>)}</nav>
-        <div className="sftp-directory-tools">
-          <button type="button" aria-label="收藏当前目录" aria-pressed={workspace.bookmarks.includes(path)} disabled={!connectionId || loading} onClick={() => commitWorkspace((current) => toggleDirectoryBookmark(current, path))}><Star size={12} fill={workspace.bookmarks.includes(path) ? "currentColor" : "none"} /></button>
-          <select aria-label="目录书签与最近访问" value="" disabled={!connectionId || loading} onChange={(event) => { if (connectionId && event.target.value) { setFollowTerminal(false); void load(connectionId, event.target.value); } }}>
-            <option value="">书签与最近目录</option><optgroup label="书签">{workspace.bookmarks.map((item) => <option key={item} value={item}>{item}</option>)}</optgroup><optgroup label="最近访问">{workspace.recent.map((item) => <option key={item} value={item}>{item}</option>)}</optgroup>
-          </select>
-          <button type="button" title={terminalDirectory ? `跟随 Shell 已报告的目录：${terminalDirectory}` : "需要 Shell 报告真实目录，可先启用 Shell 集成"} aria-pressed={followTerminal} disabled={!connectionId || !terminalDirectory} onClick={() => setFollowTerminal((value) => !value)}>跟随终端</button>
-          <button type="button" title="在当前终端切换目录（Bash / Zsh），执行前需确认" aria-label="在此目录打开终端" disabled={!connectionId || !onOpenTerminalDirectory || loading} onClick={() => onOpenTerminalDirectory?.(path)}><TerminalSquare size={13} /></button>
-        </div>
-      </div>
-      )}
-      {!dualPane && (
-      <div className="sftp-local-destination">
-        <div><span>本地保存目录</span><strong title={workspace.localDirectory}>{workspace.localDirectory || "下载时选择"}</strong></div>
-        <button type="button" onClick={() => { void open({ title: "选择本地下载目录", directory: true, multiple: false, defaultPath: workspace.localDirectory || undefined }).then((directory) => { if (typeof directory === "string") commitWorkspace((current) => ({ ...current, localDirectory: directory })); }).catch((caught) => setError(String(caught))); }}>选择…</button>
-      </div>
-      )}
       <div className={`sftp-browser ${dualPane ? "sftp-browser-dual" : "sftp-browser-single"}`}>
-        {dualPane && <LocalDirectoryPane path={workspace.localDirectory} disabled={!connectionId || planning || loading} onNavigate={(directory) => commitWorkspace((current) => ({ ...current, localDirectory: directory }))} onUpload={(paths) => void uploadFiles(paths)} downloadDirectory={workspace.localDirectory} onChooseDownloadDirectory={() => { void open({ title: "选择本地下载目录", directory: true, multiple: false, defaultPath: workspace.localDirectory || undefined }).then((directory) => { if (typeof directory === "string") commitWorkspace((current) => ({ ...current, localDirectory: directory })); }).catch((caught) => setError(String(caught))); }} />}
+        {dualPane && <LocalDirectoryPane path={workspace.localDirectory} disabled={!connectionId || planning || loading} onNavigate={(directory) => commitWorkspace((current) => ({ ...current, localDirectory: directory }))} onUpload={(paths) => void uploadFiles(paths)} downloadDirectory={workspace.localDirectory} onChooseDownloadDirectory={chooseDownloadDirectory} />}
         <section className="sftp-browser-pane">
           {dualPane && <header className="sftp-pane-title sftp-remote-pane-header"><strong>远程文件</strong><span className="sftp-pane-title-actions"><span className="sftp-remote-pane-endpoint">{session.host}:{session.port}</span></span></header>}
           {dualPane && (
           <div className="sftp-location sftp-location-in-pane sftp-pane-locbar">
-            <div className="sftp-locbar-path">
-              <span className="sftp-locbar-path-nav">
-                <button type="button" disabled={!connectionId || loading || history.index <= 0} onClick={() => moveInHistory(-1)} title="后退 (Alt+←)" aria-label="后退到上一目录"><ArrowLeft size={14} /></button>
-                <button type="button" disabled={!connectionId || loading || history.index >= history.paths.length - 1} onClick={() => moveInHistory(1)} title="前进 (Alt+→)" aria-label="前进到下一目录"><ArrowRight size={14} /></button>
-                <button type="button" disabled={!connectionId || loading || path === "/"} onClick={() => connectionId && void load(connectionId, parentPath())} title="上级目录" aria-label="上级目录"><ArrowUp size={14} /></button>
-                <button type="button" disabled={!connectionId || loading} onClick={() => connectionId && void load(connectionId, session.initialDirectory ?? ".")} title="初始目录" aria-label="初始目录"><Home size={14} /></button>
-              </span>
-              <form className="remote-path" onSubmit={(event) => { event.preventDefault(); if (connectionId && !loading && pathInput.trim()) void load(connectionId, pathInput.trim()); }}>
-                <input ref={addressInput} value={pathInput} onChange={(event) => setPathInput(event.target.value)} aria-label="远程路径" title="输入远程路径 (Ctrl / ⌘ + L)" placeholder="输入路径并按 Enter" spellCheck={false} />
-              </form>
-            </div>
-            <div className="sftp-locbar-dest sftp-directory-tools">
-              <button type="button" aria-label="收藏当前目录" aria-pressed={workspace.bookmarks.includes(path)} disabled={!connectionId || loading} onClick={() => commitWorkspace((current) => toggleDirectoryBookmark(current, path))}><Star size={12} fill={workspace.bookmarks.includes(path) ? "currentColor" : "none"} /></button>
-              <select aria-label="目录书签与最近访问" value="" disabled={!connectionId || loading} onChange={(event) => { if (connectionId && event.target.value) { setFollowTerminal(false); void load(connectionId, event.target.value); } }}>
-                <option value="">书签与最近目录</option><optgroup label="书签">{workspace.bookmarks.map((item) => <option key={item} value={item}>{item}</option>)}</optgroup><optgroup label="最近访问">{workspace.recent.map((item) => <option key={item} value={item}>{item}</option>)}</optgroup>
-              </select>
-              <button type="button" title={terminalDirectory ? `跟随 Shell 已报告的目录：${terminalDirectory}` : "需要 Shell 报告真实目录，可先启用 Shell 集成"} aria-pressed={followTerminal} disabled={!connectionId || !terminalDirectory} onClick={() => setFollowTerminal((value) => !value)}>跟随终端</button>
-              <button type="button" title="在当前终端切换目录（Bash / Zsh），执行前需确认" aria-label="在此目录打开终端" disabled={!connectionId || !onOpenTerminalDirectory || loading} onClick={() => onOpenTerminalDirectory?.(path)}><TerminalSquare size={13} /></button>
-            </div>
+            {pathNavigation}
+            {directoryTools}
           </div>
           )}
           <div className="sftp-filter-row sftp-pane-searchrow">
@@ -995,7 +1017,7 @@ export function SftpPanel({ session, terminalConnectionId, globalTransferConcurr
             <FileEntryList label="远程文件列表" entries={loading ? [] : visibleEntries} rowClass="remote-entry" selected={selectedPaths} onSelect={setSelectedPaths}
               onActivate={(entry) => entry.fileType === "directory" && connectionId ? void load(connectionId, entry.path) : void editRemote(entry)}
               onHistory={moveInHistory} onSearch={() => { searchInput.current?.focus(); searchInput.current?.select(); }}
-              onAddress={() => { addressInput.current?.focus(); addressInput.current?.select(); }} onRename={(entry) => void rename(entry)}
+              onAddress={focusAddress} onRename={(entry) => void rename(entry)}
               onMenu={(entry, x, y) => setListContextMenu({ x, y, entry })}>{(entry) => <>
                 {entry.fileType === "directory" ? <Folder size={15} /> : <File size={15} />}
                 <span className="remote-entry-name">{entry.name}</span>
@@ -1003,10 +1025,17 @@ export function SftpPanel({ session, terminalConnectionId, globalTransferConcurr
                 <span className="remote-entry-size">{entry.fileType === "directory" ? "—" : formatBytes(entry.size)}</span>
               </>}</FileEntryList>
           </div>
-          <button type="button" className="sftp-drop-hint" disabled={!connectionId || loading} onClick={() => void upload()}><ArrowUpFromLine size={13} /><span>拖入文件上传，或点击选择文件</span></button>
-          <div className="sftp-directory-summary"><span>{selectedEntries.length > 0 ? `已选 ${selectedEntries.length} 项 · ${selectedSizeLabel}` : `${visibleEntries.length} 项${visibleEntries.length !== entries.length ? ` / 共 ${entries.length} 项` : ""}`}</span><span title="↑ ↓ 浏览 · Shift 连选 · Ctrl / ⌘ + A 全选 · Ctrl / ⌘ + F 筛选">↑ ↓ 浏览 · Enter 打开</span></div>
+          {dualPane && <button type="button" className="sftp-drop-hint" disabled={!connectionId || loading} onClick={() => void upload()}><ArrowUpFromLine size={13} /><span>拖入文件上传，或点击选择文件</span></button>}
+          <div className="sftp-directory-summary">
+            <span title="↑ ↓ 浏览 · Enter 打开 · Shift 连选 · Ctrl / ⌘ + A 全选 · Ctrl / ⌘ + F 筛选">{selectedEntries.length > 0 ? `已选 ${selectedEntries.length} 项 · ${selectedSizeLabel}` : `${visibleEntries.length} 项${visibleEntries.length !== entries.length ? ` / 共 ${entries.length} 项` : ""}`}</span>
+            {dualPane ? <span>↑ ↓ 浏览 · Enter 打开</span> : <button type="button" className="sftp-drop-hint" title="拖入文件列表上传，或点击选择文件" disabled={!connectionId || loading} onClick={() => void upload()}><ArrowUpFromLine size={13} />拖入上传</button>}
+          </div>
         </section>
       </div>
+      {!dualPane && <div className="sftp-local-destination">
+        <div><span>下载到</span><strong title={workspace.localDirectory}>{workspace.localDirectory || "下载时选择"}</strong></div>
+        <button type="button" onClick={chooseDownloadDirectory} aria-label="更改本地下载目录">更改</button>
+      </div>}
       {listContextMenu && (
         <ContextMenu
           x={listContextMenu.x}

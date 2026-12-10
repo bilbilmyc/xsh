@@ -38,6 +38,29 @@ export interface TransferPlan {
   openPath: string | null;
 }
 
+/** Check independent sources in bounded groups before prompting about conflicts. */
+export async function refreshTransferSources(
+  sources: readonly RemoteEntry[],
+  stat: (path: string) => Promise<RemoteEntry | null>,
+  assertConnected: () => void,
+): Promise<RemoteEntry[]> {
+  const checked: RemoteEntry[] = [];
+  const concurrency = 4;
+  for (let i = 0; i < sources.length; i += concurrency) {
+    assertConnected();
+    const group = await Promise.all(sources.slice(i, i + concurrency).map(async (source) => {
+      const current = await stat(source.path);
+      assertConnected();
+      if (!current || (current.fileType !== source.fileType && !(source.fileType === "symlink" && current.fileType === "file"))) {
+        throw new Error(`来源已变化，请重新选择：${source.path}`);
+      }
+      return { ...current, fileType: source.fileType, name: source.name, path: source.path };
+    }));
+    checked.push(...group);
+  }
+  return checked;
+}
+
 export function transferNameError(name: string): string | null {
   if (!name || name === "." || name === ".." || /[\\/:*?"<>|\x00-\x1f\x7f]/.test(name) || /[. ]$/.test(name)) return "名称不能为空，也不能含路径分隔符、控制字符或不兼容的特殊字符。";
   if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) return "该名称是系统保留名称，请换一个。";

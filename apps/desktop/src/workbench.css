@@ -14,15 +14,20 @@
 
 .app-shell.workbench {
   --status-height: 25px;
-  grid-template-rows: 35px 37px minmax(0, 1fr) var(--status-height);
+  grid-template-rows: 35px minmax(0, 1fr) var(--status-height);
 }
 .workbench-titlebar, .workbench-commandbar {
-  display: flex; align-items: center; gap: 6px; min-width: 0; padding-left: 8px;
-  background: var(--deck-panel); border-bottom: 1px solid var(--deck-line);
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+  border-bottom: 1px solid var(--deck-line);
   user-select: none;
 }
-.workbench-titlebar { position: relative; z-index: 31; background: var(--deck-base); }
-.workbench-commandbar { position: relative; z-index: 30; padding-right: 8px; }
+.workbench-titlebar { position: relative; z-index: 31; padding-left: 8px; background: var(--deck-base); }
+:root[data-theme] .workbench-commandbar {
+  grid-area: tabs;
+  padding: 0 8px 0 0;
+  background: var(--deck-panel);
+  border-color: var(--deck-line);
+}
 .workbench-titlebar button, .workbench-commandbar button, .workbench-rail button { font-family: inherit; }
 .workbench-brand { display: inline-flex; align-items: center; gap: 7px; margin-inline: 3px 5px; }
 .workbench-brand > * { pointer-events: none; }
@@ -55,11 +60,7 @@
 .workbench-menu-items button.separated { margin-top: 4px; border-top: 1px solid var(--line-soft); }
 .workbench-menu-items small { margin-left: auto; padding-left: 10px; font-size: var(--font-xs); color: var(--muted); }
 .workbench-check { display: grid; place-items: center; width: 13px; color: var(--accent-strong); }
-:root[data-theme] .workbench-commandbar .workbench-tabs {
-  display: flex; flex: 1; align-items: center; min-width: 0; height: 100%; padding: 0;
-  gap: 5px; border: 0; border-left: 1px solid var(--deck-line); background: transparent;
-}
-.workbench-tabs .tabs-scroll { flex: 1; min-width: 0; height: 100%; align-items: stretch; gap: 1px; padding-inline: 3px 0; }
+.workbench-tabs .tabs-scroll { flex: 1; min-width: 0; height: 100%; align-items: stretch; gap: 1px; padding: 0; }
 :root[data-theme] .workbench-tabs .terminal-tab {
   display: inline-flex; flex: 0 1 auto; min-width: 81px; max-width: 190px; height: 100%;
   gap: 6px; align-items: center; padding: 0 8px; border: 0; border-bottom: 2px solid transparent; border-radius: 0;
@@ -79,28 +80,30 @@
 :root[data-theme] .workbench-tabs .pane-controls button:hover:not(:disabled),
 :root[data-theme] .workbench-tabs .pane-controls button[aria-pressed="true"] { background: var(--accent-bg); color: var(--accent-strong); }
 .workbench-tabs .pane-controls select { max-width: 100px; }
-.workbench-palette-button { margin-inline-start: auto; }
-.workbench-start-actions { display: flex; align-items: center; gap: 2px; padding-inline-start: 4px; border-inline-start: 1px solid var(--deck-line); }
+.workbench-start-actions { gap: 2px; }
 .workbench-start-actions button { font-size: var(--font-sm); white-space: nowrap; }
-:root[data-theme] .workbench-commandbar .quick-connect {
-  flex: 0 1 clamp(222px, 51vw, 528px);
+:root[data-theme] .workbench-titlebar .quick-connect {
+  flex: 0 1 244px;
   width: auto;
   min-width: 0;
   height: 27px;
-  margin: 0;
+  margin-inline-start: auto;
   border-color: var(--deck-line);
   border-radius: 4px;
   background: var(--deck-field);
 }
-.workbench-commandbar .quick-connect:focus-within { box-shadow: 0 0 0 1px var(--accent); }
-:root[data-theme] .workbench-commandbar .quick-connect input {
+:root[data-theme] .workbench-titlebar .quick-connect:focus-within {
+  flex-basis: min(38vw, 528px);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+:root[data-theme] .workbench-titlebar .quick-connect input {
   padding: 0;
   border: 0;
   background: transparent;
   font-family: var(--mono-font);
 }
-.workbench-commandbar .quick-connect > svg { color: var(--muted); }
-.workbench-commandbar .quick-connect-submit {
+.workbench-titlebar .quick-connect > svg { color: var(--muted); }
+.workbench-titlebar .quick-connect-submit {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -110,20 +113,27 @@
   padding: 0;
   color: var(--accent-strong);
 }
-.workbench-commandbar .toolbar-address-suggestions { inset-inline: 0; width: auto; min-width: 0; }
-.workbench-commandbar .toolbar-address-host { font-family: var(--mono-font); }
-.workbench-commandbar .quick-connect-create .toolbar-address-host { white-space: normal; overflow-wrap: anywhere; }
+.workbench-titlebar .toolbar-address-suggestions { inset-inline: 0; width: auto; min-width: 0; }
+.workbench-titlebar .toolbar-address-host { font-family: var(--mono-font); }
+.workbench-titlebar .quick-connect-create .toolbar-address-host { white-space: normal; overflow-wrap: anywhere; }
 .workbench-titlebar .window-controls { height: 100%; margin-left: 2px; border-left: 1px solid var(--line-soft); }
 .workbench-titlebar .window-control { width: 38px; color: var(--muted); }
 .workbench-titlebar .window-control.close:hover { color: white; }
-.workbench .workspace { --rail-width: 44px; grid-template-columns: auto minmax(0,1fr) var(--rail-width); grid-template-rows: minmax(0,1fr); }
+.workbench .workspace {
+  --rail-width: 44px;
+  grid-template-areas:
+    "sidebar tabs    rail"
+    "sidebar session rail";
+  grid-template-columns: auto minmax(0, 1fr) var(--rail-width);
+  grid-template-rows: 37px minmax(0, 1fr);
+}
 .workbench .workspace.sidebar-hidden { grid-template-columns: 0 minmax(0,1fr) var(--rail-width); }
 :root[data-theme] .workbench .workspace > .session-sidebar {
-  grid-area: 1 / 1;
+  grid-area: sidebar;
   background: var(--deck-panel);
   border-color: var(--deck-line);
 }
-.workbench .terminal-column { grid-area: 1 / 2; }
+.workbench .terminal-column { grid-area: session; }
 .workbench .terminal-workspace.has-connection-route { grid-template-rows: auto minmax(0, 1fr) auto; }
 .connection-route {
   display: flex;
@@ -151,7 +161,7 @@
 .connection-route :is(.connection-route-origin, .connection-route-state) { flex: none; white-space: nowrap; }
 .connection-route-state .connection-dot { margin: 0; }
 .workbench-rail {
-  grid-area: 1 / 3; min-height: 0; overflow-y: auto; scrollbar-width: thin;
+  grid-area: rail; min-height: 0; overflow-y: auto; scrollbar-width: thin;
   display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 5px 3px;
   border-left: 1px solid var(--deck-line); background: var(--deck-base);
 }

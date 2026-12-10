@@ -29,7 +29,11 @@ if (scenario.endsWith("terminal-flow")) {
     write.call(this, data, callback);
   };
 }
-Object.assign(window, { __qa: qa, __TAURI_INTERNALS__: { transformCallback: () => 1, unregisterCallback() {}, invoke: async () => null } });
+Object.assign(window, {
+  __qa: qa,
+  __TAURI_INTERNALS__: { transformCallback: () => 1, unregisterCallback() {}, invoke: async () => null },
+  __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+});
 const session: SavedSession = {
   id: "fixture", name: "回归测试桌面", kind: "remoteDesktop", groupId: null,
   host: "127.0.0.1", port: 22, username: "fixture", proxyJump: null,
@@ -75,7 +79,7 @@ function Fixture() {
   const [settings, setSettings] = useState(true);
   const [notice, setNotice] = useState("");
   applyPreferences(preferences);
-  if (scenario === "workspace-tools" || scenario === "ssh-config" || scenario === "session-moves") return <App />;
+  if (scenario === "workspace-tools" || scenario === "ssh-config" || scenario === "session-moves" || scenario === "sftp-docked") return <App />;
   if (scenario === "sftp-browser") return <SftpPanel session={session} expanded globalTransferConcurrency={2} onClose={() => {}} />;
   if (scenario.endsWith("terminal-flow")) return <>
     <button onClick={() => setVisible(!visible)}>切换终端可见性</button>
@@ -100,21 +104,32 @@ function Fixture() {
     <DialogHost />
   </>;
 }
-if (scenario === "sftp-browser") {
+if (scenario === "sftp-browser" || scenario === "sftp-docked") {
   Object.assign(Reflect.get(window, "__TAURI_INTERNALS__"), { metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } } });
   const item = (path: string, fileType: RemoteEntry["fileType"]): RemoteEntry => ({
-    path, name: path.split("/").pop()!, fileType, size: 128, modifiedAtUnix: null, permissions: null, owner: null, group: null,
+    path, name: path.split("/").pop()!, fileType, size: 128, modifiedAtUnix: 1700000000, permissions: null, owner: null, group: null,
   });
   api.connectSftp = async () => ({ status: "connected", connectionId: "files" });
   api.localDownloadDirectory = async () => "/local";
   api.listLocalDirectory = async () => [item("/local/a", "file"), item("/local/link", "symlink")];
   api.sftpCanonicalize = async (_, path) => path === "." ? "/srv" : path;
   api.sftpListDirectory = async (_, path) => {
+    if (scenario === "sftp-docked" && path === "/srv") {
+      return ["assets", "config", "logs", "releases", "CHANGELOG.md", "deploy.log", "health.json", "manifest.json",
+        "README.md", "release-v0.8.4.tar.gz", "release.yml", "rollout.sh", "SHA256SUMS", "version.txt"]
+        .map((name, i) => item(`/srv/${name}`, i < 4 ? "directory" : "file"));
+    }
     if (path === "/srv") return [item("/srv/logs", "directory"), item("/srv/a.txt", "file"), item("/srv/b.txt", "file")];
     if (path === "/srv/logs") return [];
     throw new Error("目录不存在");
   };
   api.listTransfers = async () => ({ transfers: [], summary: { occupiedSlots: 0, globalLimit: 2, running: 0, queued: 0, paused: 0, cancelling: 0, aggregateDownloadBytesPerSecond: 0, aggregateUploadBytesPerSecond: 0 } });
+  if (scenario === "sftp-docked") {
+    api.listGroups = async () => [];
+    api.listSessions = async () => ["web-staging", "api-staging"].map((name, i) => ({
+      ...session, id: i === 0 ? "fixture" : "api-fixture", name, kind: "ssh", remoteDesktop: null,
+    }));
+  }
 }
 if (scenario === "workspace-tools") {
   Object.assign(Reflect.get(window, "__TAURI_INTERNALS__"), { metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } } });

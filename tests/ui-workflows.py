@@ -7,6 +7,7 @@ from playwright.sync_api import sync_playwright, expect
 parser = argparse.ArgumentParser()
 parser.add_argument("--url", default="http://127.0.0.1:1420")
 parser.add_argument("--output", default="output/ux-review")
+parser.add_argument("--case", action="append", help="Run only the named fixture (repeatable)")
 args = parser.parse_args()
 out = Path(args.output)
 out.mkdir(parents=True, exist_ok=True)
@@ -16,6 +17,8 @@ with sync_playwright() as playwright:
     browser = playwright.chromium.launch(headless=True)
 
     def run(name, case, verify):
+        if args.case and case not in args.case:
+            return
         page = browser.new_page(viewport={"width": 1360, "height": 900})
         page.set_default_timeout(5000)
         errors = []
@@ -513,18 +516,163 @@ with sync_playwright() as playwright:
         expect(page.get_by_role("button", name="上传所选 1")).to_be_enabled()
 
     run("SFTP keyboard navigation, filtered multiselect and history", "sftp-browser", file_browser)
+
+    def session_tab_layout(page):
+        page.set_viewport_size({"width": 1360, "height": 860})
+        sidebar = page.locator(".session-sidebar")
+        titlebar = page.locator(".workbench-titlebar")
+        strip = page.locator(".workbench-commandbar")
+        terminal = page.locator(".terminal-column")
+        connect = page.get_by_role("combobox", name="快速连接")
+        tabs = strip.locator(".terminal-tab")
+
+        def check_alignment():
+            header, bar, pane = (item.bounding_box() for item in (titlebar, strip, terminal))
+            assert abs(header["y"] + header["height"] - bar["y"]) <= 1, "strip must meet the menu bar"
+            assert abs(bar["y"] + bar["height"] - pane["y"]) <= 1, "strip must sit directly above the session"
+            assert abs(bar["x"] - pane["x"]) <= 1, "strip and session must have the same left edge"
+            if sidebar.is_visible():
+                side = sidebar.bounding_box()
+                assert abs(side["y"] - bar["y"]) <= 1, "sidebar must start just below the menu bar"
+                assert abs(side["x"] + side["width"] - pane["x"]) <= 1
+                assert abs(side["y"] + side["height"] - pane["y"] - pane["height"]) <= 1
+            else:
+                assert pane["x"] == 0
+            if tabs.count():
+                assert abs(tabs.first.bounding_box()["x"] - pane["x"]) <= 1, "first tab must start at the session edge"
+
+        check_alignment()
+        sidebar.locator('.session-row[data-session-id="fixture"]').first.click()
+        sidebar.locator('.session-row[data-session-id="api-fixture"]').first.click()
+        expect(tabs.locator(".connection-dot.connected")).to_have_count(2)
+        expect(strip.locator(".terminal-tab.active")).to_contain_text("api-staging")
+        check_alignment()
+        idle = connect.bounding_box()["width"]
+        connect.fill("web")
+        expect(page.get_by_role("listbox", name="快速连接匹配结果")).to_be_visible()
+        assert connect.bounding_box()["width"] > idle
+        check_alignment()
+        tabs.get_by_text("web-staging", exact=True).click()
+        expect(strip.locator(".terminal-tab.active")).to_contain_text("web-staging")
+        expect(page.get_by_role("listbox", name="快速连接匹配结果")).to_be_hidden()
+        connect.press("Escape")
+
+        divider = sidebar.get_by_role("separator")
+        width = sidebar.bounding_box()["width"]
+        grip = divider.bounding_box()
+        x, y = grip["x"] + grip["width"] / 2, grip["y"] + 16
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x + 48, y)
+        assert sidebar.bounding_box()["width"] == width + 48
+        check_alignment()
+        page.mouse.up()
+        divider.press("ArrowLeft")
+        resized = sidebar.bounding_box()["width"]
+        assert resized < width + 48
+        sidebar.get_by_role("button", name="收起会话侧栏").click()
+        expect(sidebar).to_have_count(0)
+        check_alignment()
+        page.get_by_role("button", name="显示会话管理器").click()
+        expect(sidebar).to_be_visible()
+        assert sidebar.bounding_box()["width"] == resized
+        check_alignment()
+        tabs.get_by_text("api-staging", exact=True).click()
+        expect(strip.locator(".terminal-tab.active")).to_contain_text("api-staging")
+        assert page.evaluate("window.__qa.connections") == 2
+        page.evaluate(r"""window.__qa.sendOutput(new TextEncoder().encode('fixture@api-staging:~$ pwd\r\n/home/fixture\r\nfixture@api-staging:~$ ').buffer)""")
+        page.wait_for_function("window.__qa.acknowledgements.some(ack => ack.id === 'ssh-2')")
+        page.mouse.move(0, 0)
+        page.screenshot(path=str(out / "session-tabs.png"), clip={"x": 0, "y": 0, "width": 1360, "height": 290})
+        page.set_viewport_size({"width": 980, "height": 640})
+        check_alignment()
+
+    run("session tabs align with the pane through resizing, collapsing and quick connect", "sftp-docked", session_tab_layout)
+
+    def docked_files(page):
+        page.set_viewport_size({"width": 1360, "height": 860})
+        page.locator('.session-row[data-session-id="fixture"]').first.click()
+        expect(page.locator(".terminal-tab.active .connection-dot.connected")).to_be_visible()
+        bar = page.get_by_role("region", name="快捷命令栏")
+        expect(bar.get_by_role("button", name="添加命令")).to_be_visible()
+        assert bar.bounding_box()["height"] <= 36
+        bar.get_by_role("button", name="添加命令").click()
+        editor = page.locator(".quick-command-editor-modal")
+        editor.get_by_label("按钮名称").fill("查看目录")
+        editor.get_by_label("点击后发送的命令").fill("pwd")
+        editor.get_by_role("button", name="保存", exact=True).click()
+        saved = bar.get_by_role("button", name="查看目录")
+        expect(saved).to_be_visible()
+        assert bar.bounding_box()["height"] > 36
+        saved.dblclick()
+        editor.get_by_role("button", name="移除").click()
+        assert bar.bounding_box()["height"] <= 36
+
+        page.get_by_role("button", name="SFTP 文件", exact=True).click()
+        panel = page.locator(".sftp-panel")
+        listing = panel.get_by_role("listbox", name="远程文件列表")
+        expect(listing.get_by_role("option")).to_have_count(14)
+        expect(listing.get_by_role("option").last).to_be_in_viewport(ratio=1)
+        expect(panel.get_by_role("button", name="修改时间")).to_be_visible()
+        row = listing.get_by_role("option", name="deploy.log", exact=False)
+        row.click()
+        download = panel.get_by_role("button", name="下载 (1)", exact=True)
+        download.click()
+        dialog = page.get_by_role("dialog", name="确认下载目标")
+        expect(dialog).to_contain_text("deploy.log")
+        dialog.get_by_role("button", name="取消", exact=True).click()
+        expect(row).to_have_attribute("aria-selected", "true")
+        expect(panel.get_by_role("button", name="更改本地下载目录")).to_be_visible()
+
+        options = panel.get_by_text("目录选项", exact=True)
+        address = panel.get_by_role("textbox", name="远程路径")
+        expect(address).to_be_hidden()
+        listing.press("Control+l")
+        expect(address).to_be_focused()
+        expect(address).to_have_value("/srv")
+        address.press("Escape")
+        expect(address).to_be_hidden()
+        expect(options).to_be_focused()
+        options.click()
+        star = panel.get_by_role("button", name="收藏当前目录")
+        star.click()
+        expect(star).to_have_attribute("aria-pressed", "true")
+        expect(panel.get_by_role("combobox", name="目录书签与最近访问")).to_be_visible()
+        options.click()
+        splitter = page.get_by_role("separator", name="调整工具面板宽度")
+        for _ in range(5):
+            splitter.press("ArrowRight")
+        expect(panel.get_by_role("button", name="修改时间")).to_be_hidden()
+        expect(row).to_be_visible()
+        expect(download).to_be_in_viewport(ratio=1)
+        splitter.dblclick()
+        expect(panel.get_by_role("button", name="修改时间")).to_be_visible()
+        panel.get_by_role("button", name="切换本地远程双栏").click()
+        expect(panel.get_by_role("listbox", name="本地文件列表")).to_be_visible()
+        page.get_by_role("button", name="返回终端").click()
+        expect(row).to_have_attribute("aria-selected", "true")
+        panel.get_by_role("button", name="关闭文件面板").click()
+        expect(panel).to_have_count(0)
+
+    run("docked SFTP density, directory shortcuts, transfer selection and terminal chrome", "sftp-docked", docked_files)
     def top_menus(page):
         bar = page.get_by_role("menubar", name="应用菜单")
         titles = bar.get_by_role("menuitem")
         expect(titles).to_have_text(["文件", "编辑", "查看", "工具", "选项", "窗口", "帮助"])
-        expect(page.locator(".workbench-titlebar")).to_have_css("background-color", "rgb(17, 17, 17)")
+        expect(page.locator("html")).to_have_attribute("data-theme", "black")
         for width, height in [(980, 640), (1360, 900)]:
             page.set_viewport_size({"width": width, "height": height})
             boxes = [title.bounding_box() for title in titles.all()]
             for left, right in zip(boxes, boxes[1:]):
                 assert left["y"] == right["y"] and left["x"] + left["width"] <= right["x"]
-            assert boxes[-1]["x"] + boxes[-1]["width"] <= page.locator(".quick-connect").bounding_box()["x"]
-            assert boxes[0]["y"] + boxes[0]["height"] <= page.locator(".workbench-tabs").bounding_box()["y"]
+            address = page.get_by_role("combobox", name="快速连接")
+            address.focus()
+            field = page.locator(".quick-connect").bounding_box()
+            palette = page.get_by_role("button", name="工作区操作面板").bounding_box()
+            assert boxes[-1]["x"] + boxes[-1]["width"] <= field["x"]
+            assert field["x"] + field["width"] <= palette["x"]
+            assert field["y"] <= boxes[0]["y"] + boxes[0]["height"] / 2 <= field["y"] + field["height"]
+            assert field["y"] + field["height"] <= page.locator(".workbench-commandbar").bounding_box()["y"]
             expect(bar.get_by_role("menuitem", name="帮助", exact=True)).to_be_in_viewport()
         file = bar.get_by_role("menuitem", name="文件", exact=True)
         help_title = bar.get_by_role("menuitem", name="帮助", exact=True)
@@ -561,7 +709,7 @@ with sync_playwright() as playwright:
         search.fill("staging 127.0.")
         expect(page.get_by_role("option")).to_have_count(1)
         search.press("Enter")
-        expect(page.locator(".connection-dot.connected")).to_be_visible()
+        expect(page.locator(".terminal-tab.active .connection-dot.connected")).to_be_visible()
         terminal_input = page.locator(".xterm-helper-textarea")
         terminal_screen = page.locator(".terminal-pane.focused .xterm-screen")
         tools_button = page.get_by_role("button", name="终端操作", exact=True)
@@ -845,6 +993,7 @@ with sync_playwright() as playwright:
         assert page.evaluate("window.__qa.connections") == 0
 
         page.reload()
+        bar.get_by_role("button", name="展开快捷命令（已保存 1 项）").click()
         expect(item).to_be_in_viewport()
         item.dblclick()
         expect(command).to_have_value("df -h")
@@ -859,7 +1008,7 @@ with sync_playwright() as playwright:
                 return invoke(command, args, ...rest);
             };
         }""")
-        page.get_by_role("list", name="已保存的会话").get_by_role("button", name="验收主机").click()
+        page.get_by_label("会话列表", exact=True).get_by_role("button", name="验收主机").click()
         expect(page.locator(".terminal-tab .connection-dot.connected")).to_be_visible()
         item.click()
         confirm = page.get_by_role("alertdialog")
@@ -913,4 +1062,4 @@ with sync_playwright() as playwright:
 
 print(json.dumps(results, ensure_ascii=False, indent=2))
 (out / "workflow-results.json").write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
-raise SystemExit(0 if all(result["passed"] for result in results) else 1)
+raise SystemExit(0 if results and all(result["passed"] for result in results) else 1)

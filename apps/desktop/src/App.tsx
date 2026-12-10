@@ -2066,15 +2066,15 @@ function App() {
         <span className="workbench-brand" data-tauri-drag-region>
           <img src={xshIcon} width="20" height="20" alt="" /><strong>XSH</strong>
         </span>
-        <MenuBar menus={menuBarMenus} />
-        <button className="workbench-icon-button workbench-palette-button" aria-label="工作区操作面板" title={IS_MACOS ? "工作区操作面板 (⌘⇧K)" : "工作区操作面板 (Ctrl+Shift+K)"} onClick={() => setPaletteVisible(true)}><Search size={16} /></button>
-        <WindowControls />
-      </header>
-      <div className="workbench-commandbar">
         {!sidebarVisible && <button className="workbench-icon-button" onClick={toggleSidebar}
           aria-label="显示会话管理器" title="显示会话管理器"><PanelLeftOpen size={17} /></button>}
+        <MenuBar menus={menuBarMenus} />
         <QuickConnect sessions={sessions} onOpen={openSession} onCreate={address => { openSshSessionEditor(); setQuickConnectAddress(address); }} />
-        {tabs.length > 0 ? <div className="tab-bar workbench-tabs" data-tauri-drag-region>
+        <button className="workbench-icon-button" aria-label="工作区操作面板" title={IS_MACOS ? "工作区操作面板 (⌘⇧K)" : "工作区操作面板 (Ctrl+Shift+K)"} onClick={() => setPaletteVisible(true)}><Search size={16} /></button>
+        <WindowControls />
+      </header>
+      <div className={`workspace ${sidebarVisible ? "" : "sidebar-hidden"}`}>
+        {tabs.length > 0 ? <div className="workbench-commandbar tab-bar workbench-tabs" data-tauri-drag-region>
           <div className="tabs-scroll" data-tauri-drag-region>
             {tabs.map((tab) => (
               <button
@@ -2148,13 +2148,10 @@ function App() {
               window.dispatchEvent(new CustomEvent("xsh:terminal-action", { detail: { kind: "tools", x: right, y: bottom + 4, opener: event.currentTarget } }));
             }}><Ellipsis size={17} /></button>}
           </div>
-        </div> : <div className="workbench-start-actions">
+        </div> : <div className="workbench-commandbar workbench-start-actions" data-tauri-drag-region>
           <button type="button" className="workbench-icon-button" onClick={openSshSessionEditor}><Plus size={15} aria-hidden="true" />新建会话</button>
           <button type="button" className="workbench-icon-button" onClick={() => setWorkspaceManagerVisible(true)}><History size={15} aria-hidden="true" />恢复工作区</button>
         </div>}
-      </div>
-
-      <div className={`workspace ${sidebarVisible ? "" : "sidebar-hidden"}`}>
         {sidebarVisible && <SessionSidebar
           onCollapse={toggleSidebar}
           groups={groups}

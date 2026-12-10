@@ -2,6 +2,7 @@ import type { AuthChallenge } from "../types";
 import { AuthChallengeForm } from "./AuthChallengeForm";
 import { LocalCommandInput } from "./LocalCommandInput";
 import { TerminalInputWriter } from "../terminal-input-writer";
+import { backgroundTerminalOutput } from "../terminal-background-output";
 import { sessionEndpoint } from "../session-display";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
@@ -208,7 +209,7 @@ export function TerminalPane({
     let pendingOutputBytes = 0;
     let lastOutputAt = -Infinity;
     const outputFrameBudgetBytes = 512 * 1024;
-    // xterm can yield only between writes. Keep each write within a backend chunk.
+    // xterm can yield only between writes. Keep foreground writes short.
     const outputWriteBudgetBytes = 64 * 1024;
     const outputStatsEnabled = import.meta.env.DEV;
     let outputBytesSinceSample = 0;
@@ -380,13 +381,18 @@ export function TerminalPane({
       pendingOutput = pendingOutput.slice(pendingOutputHead);
       pendingOutputHead = 0;
     };
-    const flushOutput = (drainAll = false) => {
+    const flushOutput = (drainAll = false, backgroundParsed?: () => void) => {
       outputFlushFrame = undefined;
       outputFlushTimer = undefined;
-      if (disposed) return;
+      if (disposed) { backgroundParsed?.(); return; }
       const startedAt = performance.now();
       const budget = drainAll ? Number.MAX_SAFE_INTEGER : outputFrameBudgetBytes;
+      // Background SSH gets one parser slot. Coalesce at most two backend
+      // chunks in it so sustained output doesn't stall waiting for callbacks.
+      const writeBudget = backgroundParsed && !isWsl && !backgroundTerminalOutput.foregroundInputPending
+        ? 2 * outputWriteBudgetBytes : outputWriteBudgetBytes;
       if (pendingOutputBytes <= 0) {
+        backgroundParsed?.();
         reportOutputStats();
         return;
       }
@@ -398,15 +404,21 @@ export function TerminalPane({
         let text = first.text;
         while (pendingOutputHead < pendingOutput.length) {
           const next = pendingOutput[pendingOutputHead];
-          if (next.acknowledge !== first.acknowledge || bytes + next.bytes > outputWriteBudgetBytes) break;
+          if (next.acknowledge !== first.acknowledge || bytes + next.bytes > writeBudget) break;
           text += next.text;
           bytes += next.bytes;
           pendingOutputHead++;
         }
-        terminal.write(text, () => first.acknowledge(bytes));
+        terminal.write(text, () => {
+          try {
+            first.acknowledge(bytes);
+          } finally {
+            backgroundParsed?.();
+          }
+        });
         flushedBytes += bytes;
         // Several hidden ConPTY streams share the same parser thread as the active tab.
-        if (!drainAll && isWsl && !visibleRef.current) break;
+        if (backgroundParsed || (!drainAll && isWsl && !visibleRef.current)) break;
       }
       pendingOutputBytes -= flushedBytes;
 
@@ -417,7 +429,16 @@ export function TerminalPane({
       reportOutputStats();
       if (!drainAll) scheduleOutputFlush();
     };
+    const flushBackground = (parsed: () => void) => {
+      if (visibleRef.current || document.hidden) {
+        parsed();
+        scheduleOutputFlush();
+      } else {
+        flushOutput(false, parsed);
+      }
+    };
     const cancelOutputFlush = () => {
+      backgroundTerminalOutput.cancel(flushBackground);
       if (outputFlushFrame !== undefined) {
         window.cancelAnimationFrame(outputFlushFrame);
         outputFlushFrame = undefined;
@@ -436,6 +457,8 @@ export function TerminalPane({
       if (disposed || pendingOutputBytes === 0 || outputFlushFrame !== undefined || outputFlushTimer !== undefined) return;
       if (visibleRef.current && !document.hidden) {
         outputFlushFrame = window.requestAnimationFrame(() => flushOutput(false));
+      } else if (!document.hidden) {
+        backgroundTerminalOutput.schedule(flushBackground);
       } else {
         // rAF may stop in a background window. Hidden WSL tabs drain one
         // write per tick, so use a shorter interval to keep their flow window moving.
@@ -501,6 +524,7 @@ export function TerminalPane({
     };
     const queueText = (text: string) => {
       if (!writer || writer.connectionId !== connectionIdRef.current) return;
+      if (visibleRef.current && !document.hidden) backgroundTerminalOutput.noteForegroundInput();
       const before = promptTracker.snapshot(connectionIdRef.current, terminal.buffer.active);
       const submitted = promptTracker.input(text);
       if (submitted && !/^\s/.test(submitted) && safeCompletionCommand(submitted)) {
@@ -1249,6 +1273,7 @@ export function TerminalPane({
       if (wakeCheckTimer) window.clearInterval(wakeCheckTimer);
       if (selectionCopyTimer) window.clearTimeout(selectionCopyTimer);
       cancelOutputFlush();
+      backgroundTerminalOutput.disposePane(flushBackground);
       if (promptFrame !== undefined) window.cancelAnimationFrame(promptFrame);
       publishPromptRef.current = null;
       sendCommandRef.current = null;

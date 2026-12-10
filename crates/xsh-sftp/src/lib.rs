@@ -2899,7 +2899,14 @@ async fn upload_file_sftp(
         return Ok(TransferStatus::Completed);
     }
 
-    if let Some(destination) = remote_symlink_metadata_if_exists(session, remote_path).await? {
+    let temporary_path = upload_temporary_path(remote_path);
+    let metadata_path = upload_metadata_path(remote_path);
+    let (destination, local_metadata, checkpoint) = tokio::try_join!(
+        remote_symlink_metadata_if_exists(session, remote_path),
+        async { Ok(tokio::fs::metadata(local_path).await?) },
+        inspect_upload_checkpoint(session, &temporary_path, &metadata_path, expected_metadata),
+    )?;
+    if let Some(destination) = destination {
         if destination.file_type() != FileType::File {
             bail!("remote destination is not a regular file and cannot be overwritten");
         }
@@ -2908,17 +2915,15 @@ async fn upload_file_sftp(
         }
     }
 
-    let local_metadata = tokio::fs::metadata(local_path).await?;
     let actual_metadata = make_upload_resume_metadata(local_path, remote_path, &local_metadata);
     if &actual_metadata != expected_metadata {
         bail!("local source changed before upload started");
     }
 
-    let temporary_path = upload_temporary_path(remote_path);
-    let metadata_path = upload_metadata_path(remote_path);
-    let resumable_bytes =
-        resumable_upload_bytes(session, &temporary_path, &metadata_path, expected_metadata).await?;
-    let mut transferred = resumable_bytes.unwrap_or(0);
+    let mut transferred = match checkpoint {
+        UploadCheckpoint::Resume(bytes) => bytes,
+        _ => 0,
+    };
     let resume_matches = if transferred == 0 {
         true
     } else {
@@ -2936,9 +2941,17 @@ async fn upload_file_sftp(
             ResumeVerificationOutcome::Finished(status) => return Ok(status),
         }
     };
-    if resumable_bytes.is_none() || !resume_matches {
-        remove_remote_file_if_exists(session, &temporary_path).await?;
-        remove_remote_file_if_exists(session, &metadata_path).await?;
+    let reuse_partial = matches!(checkpoint, UploadCheckpoint::Resume(_)) && resume_matches;
+    if !reuse_partial {
+        if matches!(
+            checkpoint,
+            UploadCheckpoint::Restart { has_partial: true } | UploadCheckpoint::Resume(_)
+        ) {
+            remove_remote_file_if_exists(session, &temporary_path).await?;
+        }
+        if !matches!(checkpoint, UploadCheckpoint::Fresh) {
+            remove_remote_file_if_exists(session, &metadata_path).await?;
+        }
         write_upload_resume_metadata(session, &metadata_path, expected_metadata).await?;
         transferred = 0;
     }
@@ -2949,15 +2962,19 @@ async fn upload_file_sftp(
         local.seek(SeekFrom::Start(transferred)).await?;
     }
 
+    let flags = if reuse_partial {
+        OpenFlags::WRITE
+    } else {
+        OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE
+    };
     let mut remote = session
-        .open_with_flags(temporary_path.clone(), OpenFlags::CREATE | OpenFlags::WRITE)
+        .open_with_flags(temporary_path.clone(), flags)
         .await?;
     if transferred > 0 {
         remote.seek(SeekFrom::Start(transferred)).await?;
     }
 
-    // 256 KiB matches russh-sftp's maximum write size so every pipelined
-    // SSH_FXP_WRITE carries a full packet instead of a quarter of one.
+    // russh-sftp pipelines the writes and splits them at the peer's limit.
     let mut buffer = vec![0_u8; 256 * 1024];
     loop {
         if let Some(status) = run_gate.wait_until_running(control).await? {
@@ -3072,21 +3089,15 @@ async fn upload_file_ftp(
             .await
             .map_err(|error| anyhow::anyhow!(error))?;
         let mut head_buf = vec![0u8; partial_size.min(RESUME_VERIFICATION_BLOCK_BYTES) as usize];
-        use tokio::io::AsyncReadExt;
-        let head_read = remote_head.read(&mut head_buf).await?;
+        remote_head.read_exact(&mut head_buf).await?;
         drop(remote_head);
-        let mut local_head = vec![0u8; head_read];
-        use tokio::io::AsyncSeekExt;
-        local.seek(SeekFrom::Start(0)).await?;
+        let mut local_head = vec![0u8; head_buf.len()];
         local.read_exact(&mut local_head).await?;
-        if head_read == 0 || local_head != head_buf[..head_read] {
-            // Mismatch: truncate and restart.
-            let mut client = ftp.lock().await;
-            let _ = client.remove_file(&temporary_path).await;
-        } else {
+        if local_head == head_buf {
             transferred = partial_size;
-            local.seek(SeekFrom::Start(transferred)).await?;
         }
+        // STOR replaces the partial on mismatch. Rewind the sampled prefix.
+        local.seek(SeekFrom::Start(transferred)).await?;
     }
 
     progress(transferred);
@@ -3110,8 +3121,6 @@ async fn upload_file_ftp(
         match client.open_append(&temporary_path).await {
             Ok(w) => w,
             Err(_) => {
-                let mut client = ftp.lock().await;
-                let _ = client.remove_file(&temporary_path).await;
                 transferred = 0;
                 local.seek(SeekFrom::Start(0)).await?;
                 client
@@ -3122,6 +3131,7 @@ async fn upload_file_ftp(
         }
     };
     drop(client);
+    progress(transferred);
     loop {
         if let Some(status) = run_gate.wait_until_running(control).await? {
             writer.shutdown().await.ok();
@@ -3247,21 +3257,29 @@ fn upload_resume_metadata_matches(
         && saved.modified_at_unix_nanos == expected.modified_at_unix_nanos
 }
 
-async fn resumable_upload_bytes(
+enum UploadCheckpoint {
+    Fresh,
+    Restart { has_partial: bool },
+    Resume(u64),
+}
+
+async fn inspect_upload_checkpoint(
     session: &SftpSession,
     temporary_path: &str,
     metadata_path: &str,
     expected: &UploadResumeMetadata,
-) -> anyhow::Result<Option<u64>> {
-    let temporary_metadata = remote_symlink_metadata_if_exists(session, temporary_path).await?;
-    let resume_metadata = remote_symlink_metadata_if_exists(session, metadata_path).await?;
+) -> anyhow::Result<UploadCheckpoint> {
+    let (temporary_metadata, resume_metadata) = tokio::try_join!(
+        remote_symlink_metadata_if_exists(session, temporary_path),
+        remote_symlink_metadata_if_exists(session, metadata_path),
+    )?;
     let Some(resume_metadata) = resume_metadata else {
         if temporary_metadata.is_some() {
             bail!(
                 "SFTP upload checkpoint collision at {temporary_path}; its metadata is missing, so the existing file was left untouched"
             );
         }
-        return Ok(None);
+        return Ok(UploadCheckpoint::Fresh);
     };
     if resume_metadata.file_type() != FileType::File {
         bail!(
@@ -3293,7 +3311,7 @@ async fn resumable_upload_bytes(
     }
 
     let Some(temporary_metadata) = temporary_metadata else {
-        return Ok(None);
+        return Ok(UploadCheckpoint::Restart { has_partial: false });
     };
     if temporary_metadata.file_type() != FileType::File {
         bail!(
@@ -3302,7 +3320,11 @@ async fn resumable_upload_bytes(
     }
     let partial_bytes = temporary_metadata.len();
 
-    Ok(can_resume_upload(&saved, expected, partial_bytes).then_some(partial_bytes))
+    Ok(if can_resume_upload(&saved, expected, partial_bytes) {
+        UploadCheckpoint::Resume(partial_bytes)
+    } else {
+        UploadCheckpoint::Restart { has_partial: true }
+    })
 }
 
 async fn verify_upload_resume_samples(
@@ -3562,7 +3584,9 @@ async fn read_remote_resume_metadata(session: &SftpSession, path: &str) -> anyho
 // SSH_FXP_READ in flight, which caps serial throughput at chunk/RTT, so
 // downloads open several handles and claim disjoint ranges from one queue.
 const DOWNLOAD_PIPELINE_HANDLES: usize = 6;
-const DOWNLOAD_CHUNK_BYTES: usize = 256 * 1024;
+// russh-sftp's default packet limit includes nine bytes of FXP_DATA framing
+// when the peer does not advertise limits. Start with one usable payload.
+const DOWNLOAD_CHUNK_BYTES: usize = 256 * 1024 - 9;
 // Covers readers, the channel AND the writer's out-of-order map. A chunk
 // releases its slot only after it has been written or discarded.
 const DOWNLOAD_BUFFERED_CHUNKS: usize = DOWNLOAD_PIPELINE_HANDLES * 2;
@@ -3618,23 +3642,24 @@ struct DownloadPipeline {
 
 struct DownloadReadWork {
     next_offset: AtomicU64,
+    range_bytes: AtomicU64,
     total_bytes: u64,
     buffers: Arc<Semaphore>,
 }
 
 impl DownloadReadWork {
     fn claim_range(&self) -> Option<(u64, usize)> {
+        // Use the same size for the reservation and the returned range even if
+        // a sibling observes a smaller server limit concurrently.
+        let range_bytes = self.range_bytes.load(Ordering::Relaxed);
         self.next_offset
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |offset| {
-                (offset < self.total_bytes).then(|| {
-                    offset
-                        .saturating_add(DOWNLOAD_CHUNK_BYTES as u64)
-                        .min(self.total_bytes)
-                })
+                (offset < self.total_bytes)
+                    .then(|| offset.saturating_add(range_bytes).min(self.total_bytes))
             })
             .ok()
             .map(|offset| {
-                let bytes = (self.total_bytes - offset).min(DOWNLOAD_CHUNK_BYTES as u64);
+                let bytes = (self.total_bytes - offset).min(range_bytes);
                 (offset, bytes as usize)
             })
     }
@@ -3677,6 +3702,7 @@ async fn spawn_download_pipeline(
     let recycle: DownloadBufferPool = Arc::new(StdMutex::new(Vec::new()));
     let work = Arc::new(DownloadReadWork {
         next_offset: AtomicU64::new(start_offset),
+        range_bytes: AtomicU64::new(DOWNLOAD_CHUNK_BYTES as u64),
         total_bytes,
         buffers: Arc::new(Semaphore::new(DOWNLOAD_BUFFERED_CHUNKS)),
     });
@@ -3788,6 +3814,14 @@ async fn run_download_reader(
                         break;
                     }
                     Ok(read) => {
+                        if filled == 0 && reserved_end == desired && read < desired && read >= 4096
+                        {
+                            // Keep future ranges a whole number of observed
+                            // payloads. Still fill this already-claimed range.
+                            let aligned = desired / read * read;
+                            work.range_bytes
+                                .fetch_min(aligned as u64, Ordering::Relaxed);
+                        }
                         filled += read;
                         received += read;
                     }
@@ -3880,12 +3914,7 @@ async fn download_file(
                     ResumeVerificationOutcome::Finished(status) => return Ok(status),
                 }
             }
-            ConnectionBackend::Ftp { .. } => {
-                // FTP lacks SEEK on the data stream; resume verifies by
-                // byte count only. Size mismatches already reset `transferred`
-                // above via `can_resume_download`.
-                true
-            }
+            ConnectionBackend::Ftp { .. } => true,
         }
     };
     if !resume_matches {
@@ -3898,7 +3927,8 @@ async fn download_file(
 
     let mut local = tokio::fs::OpenOptions::new()
         .create(true)
-        .append(true)
+        .write(true)
+        .truncate(false)
         .open(&temporary_path)
         .await?;
     if transferred == request.total_bytes {
@@ -3911,6 +3941,9 @@ async fn download_file(
         )
         .await?;
         return Ok(TransferStatus::Completed);
+    }
+    if transferred > 0 {
+        local.seek(SeekFrom::Start(transferred)).await?;
     }
 
     match backend {
@@ -4004,11 +4037,17 @@ async fn download_file(
             // "already in transfer" rejections. We therefore download with a
             // single stream and rely on the existing bandwidth scheduler.
             let mut client = ftp.lock().await;
-            let mut remote = client
-                .open_read(request.remote_path)
+            let (mut remote, stream_start) = client
+                .open_read_from(request.remote_path, transferred)
                 .await
                 .map_err(|error| anyhow::anyhow!(error))?;
             drop(client);
+            if stream_start != transferred {
+                local.set_len(stream_start).await?;
+                local.seek(SeekFrom::Start(stream_start)).await?;
+                transferred = stream_start;
+                progress(transferred);
+            }
             let mut buffer = vec![0u8; 256 * 1024];
             loop {
                 if let Some(status) = run_gate.wait_until_running(control).await? {
@@ -4040,6 +4079,18 @@ async fn download_file(
                 permit.commit(read)?;
                 if read == 0 {
                     break;
+                }
+                // Validate REST before the last write: even an interruption
+                // must not leave a full-size, unverified checkpoint to publish.
+                if stream_start > 0 && transferred + read as u64 == request.total_bytes {
+                    match remote.read(&mut [0; 1]).await {
+                        Ok(0) => {}
+                        result => {
+                            local.set_len(0).await?;
+                            result?;
+                            bail!("FTP server returned data past the expected resume range");
+                        }
+                    }
                 }
                 local.write_all(&buffer[..read]).await?;
                 transferred += read as u64;

@@ -52,14 +52,15 @@ export function QuickCommandBar({
   onToast,
 }: QuickCommandBarProps) {
   const [expansion, setExpansion] = useState<boolean | null>(null);
-  const expanded = expansion ?? (targetName !== null || broadcastEnabled);
+  const savedCount = items.filter(Boolean).length;
+  const expanded = expansion ?? (targetName !== null || broadcastEnabled || savedCount === 0);
+  const compact = expanded && savedCount === 0 && !broadcastEnabled;
   const [editor, setEditor] = useState<EditorState>(null);
   const [error, setError] = useState<string | null>(null);
   const [sentItemId, setSentItemId] = useState<string | null>(null);
   const [draggedSlot, setDraggedSlot] = useState<number | null>(null);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; slot: number } | null>(null);
   const clickTimerRef = useRef<number | null>(null);
-  const savedCount = items.filter(Boolean).length;
   const targetDescription = broadcastEnabled
     ? `广播已开启 · ${broadcastTargetCount} 个已连接会话`
     : canSend && targetName ? `发送至：${targetName}` : unavailableReason || "连接会话后可发送，离线也可管理命令";
@@ -125,6 +126,7 @@ export function QuickCommandBar({
     const next = [...items];
     next[slot] = item ? updateQuickCommand(item, draft) : createQuickCommand(draft);
     onChange(next);
+    setExpansion(true);
     setEditor(null);
     onToast("快捷命令已保存。 ");
   };
@@ -241,10 +243,16 @@ export function QuickCommandBar({
     buttons[nextIndex]?.focus();
   };
 
+  const addCommand = <button type="button" className="quick-command-add" disabled={nextEmptySlot() < 0}
+    onClick={(event) => { event.stopPropagation(); openEditor(nextEmptySlot()); }}
+    onDoubleClick={(event) => event.stopPropagation()}
+    title={nextEmptySlot() < 0 ? "已保存 10 项，请编辑或删除已有命令" : "添加快捷命令，无需连接服务器"}>
+    <Plus size={13} /><span>添加命令</span>
+  </button>;
   return (
     <>
       <section
-        className={`quick-command-bar quick-command-ux ${expanded ? "expanded" : "collapsed"} ${broadcastEnabled ? "is-broadcast" : ""}`}
+        className={`quick-command-bar quick-command-ux ${expanded ? "expanded" : "collapsed"} ${compact ? "compact" : ""} ${broadcastEnabled ? "is-broadcast" : ""}`}
         aria-label="快捷命令栏"
         onDoubleClick={handleBarDoubleClick}
         title="单击发送；双击或右键编辑；拖拽按钮可调整顺序"
@@ -252,7 +260,7 @@ export function QuickCommandBar({
         <div className="quick-command-title">
           <TerminalSquare size={14} />
           <span>快捷命令</span>
-          <span className="quick-command-count">{savedCount}</span>
+          {!compact && <span className="quick-command-count">{savedCount}</span>}
           <button
             type="button"
             className="quick-command-help"
@@ -264,6 +272,7 @@ export function QuickCommandBar({
             <CircleHelp size={13} />
           </button>
         </div>
+        {compact && <div className="quick-command-inline-add" id="quick-command-slots">{addCommand}</div>}
         <div
           className={`quick-command-target ${broadcastEnabled ? "broadcast" : ""} ${!canSend ? "unavailable" : ""}`}
           role="status"
@@ -284,7 +293,7 @@ export function QuickCommandBar({
         >
           <ChevronDown size={15} />
         </button>
-        {expanded && (
+        {expanded && !compact && (
           <>
             <div className="quick-command-slots" id="quick-command-slots">
               {savedCount === 0 && <span className="quick-command-empty">还没有快捷命令，可先添加常用命令</span>}
@@ -321,17 +330,7 @@ export function QuickCommandBar({
                   {item.shortcut && <kbd>{IS_MACOS ? "⌘" : "Ctrl+Shift+"}{item.shortcut.slice(-1)}</kbd>}
                 </button>
               ) : null)}
-              <button
-                type="button"
-                className="quick-command-add"
-                disabled={nextEmptySlot() < 0}
-                onClick={(event) => { event.stopPropagation(); openEditor(nextEmptySlot()); }}
-                onDoubleClick={(event) => event.stopPropagation()}
-                title={nextEmptySlot() < 0 ? "已保存 10 项，请编辑或删除已有命令" : "添加快捷命令，无需连接服务器"}
-              >
-                <Plus size={13} />
-                <span>添加命令</span>
-              </button>
+              {addCommand}
             </div>
           </>
         )}

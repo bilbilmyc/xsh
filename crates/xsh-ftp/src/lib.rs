@@ -272,6 +272,32 @@ impl FtpClient {
         Ok(Box::new(stream))
     }
 
+    /// The returned offset is the start of the *opened* RETR stream. Only
+    /// discard a local checkpoint after a replacement stream actually opens.
+    pub async fn open_read_from(
+        &mut self,
+        path: &str,
+        offset: u64,
+    ) -> Result<(Box<dyn AsyncRead + Send + Unpin>, u64), FtpClientError> {
+        if let Ok(restart) = usize::try_from(offset)
+            && restart > 0
+        {
+            self.inner
+                .resume_transfer(restart)
+                .await
+                .map_err(|e| FtpClientError::Transfer(format_ftp_error(&e)))?;
+            match self.inner.retr_as_stream(path).await {
+                Ok(stream) => return Ok((Box::new(stream), offset)),
+                // suppaftp sends REST directly before RETR and consumes the
+                // offset even on failure. Some servers reject REST or its offset.
+                Err(FtpError::UnexpectedResponse(reply))
+                    if matches!(reply.status as u32, 500..=504 | 550 | 551 | 554) => {}
+                Err(error) => return Err(FtpClientError::Transfer(format_ftp_error(&error))),
+            }
+        }
+        Ok((self.open_read(path).await?, 0))
+    }
+
     /// Open a writable stream for `path`. The stream truncates/creates;
     /// use [`open_append`](Self::open_append) for resume. Call
     /// [`finish_write`](Self::finish_write) after shutdown to learn the

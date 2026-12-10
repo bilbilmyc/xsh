@@ -98,6 +98,15 @@
   padding-bottom: 1px;
 }
 
+.quick-command-bar.quick-command-ux.compact {
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  gap: 8px;
+  min-height: 34px;
+  padding: 2px 8px;
+}
+.quick-command-inline-add { display: flex; }
+.quick-command-inline-add .quick-command-add { height: auto; min-height: 24px; padding: 1px 5px; border-color: transparent; }
+
 @media (max-width: 900px) {
   .quick-command-bar.quick-command-ux {
     column-gap: 6px;

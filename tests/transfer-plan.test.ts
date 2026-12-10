@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { planTransferBatch, transferNameError, keepBothName, type ConflictChoice, type TransferDraft } from "../apps/desktop/src/transfer-plan.ts";
+import { planTransferBatch, refreshTransferSources, transferNameError, keepBothName, type ConflictChoice, type TransferDraft } from "../apps/desktop/src/transfer-plan.ts";
 import type { RemoteEntry } from "../apps/desktop/src/types.ts";
 
 const entry = (path: string, fileType: RemoteEntry["fileType"] = "file"): RemoteEntry => ({
@@ -20,6 +20,32 @@ function fixture(direction: "upload" | "download" = "upload") {
   };
   return { draft, existing, children, choices, adapter, disconnect() { connected = false; } };
 }
+
+test("preflight caps outstanding stats and preserves selected source order and symlinks", async () => {
+  const sources = Array.from({ length: 9 }, (_, i) => entry(`/f${i}`, i === 3 ? "symlink" : "file"));
+  const pending: (() => void)[] = [];
+  const result = refreshTransferSources(sources, (path) => new Promise(resolve => {
+    pending.push(() => resolve({ ...entry(path), size: 7 }));
+  }), () => {});
+  for (const count of [4, 4, 1]) {
+    assert.equal(pending.length, count);
+    pending.splice(0).reverse().forEach(finish => finish());
+    await new Promise(resolve => setTimeout(resolve, 0));
+  }
+  assert.deepEqual(await result, sources.map(source => ({ ...source, size: 7 })));
+});
+
+test("preflight stops scheduling further groups when a lookup fails or the connection changes", async () => {
+  const sources = Array.from({ length: 12 }, (_, i) => entry(`/f${i}`));
+  for (const disconnect of [true, false]) {
+    let calls = 0;
+    await assert.rejects(refreshTransferSources(sources, async () => {
+      ++calls;
+      return disconnect ? entry("/echo") : null;
+    }, () => { if (disconnect && calls === 4) throw new Error("stale"); }), disconnect ? /stale/ : /来源已变化/);
+    assert.equal(calls, 4);
+  }
+});
 
 test("fresh upload and download targets use no-overwrite writes", async () => {
   for (const direction of ["upload", "download"] as const) {

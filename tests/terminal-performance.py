@@ -148,7 +148,10 @@ INSTALL_OBSERVER = """() => {
         screen: () => Array.from({length: terminal.rows}, (_, row) => line(buffer().viewportY + row)).join('\\n'),
         contains, arm(key) {
             this.result = new Promise((resolve, reject) => {
-                const timer = setTimeout(() => reject(Error('Timed out waiting for remote key echo')), 6000);
+                const timer = setTimeout(() => reject(Error('Timed out waiting for remote key echo ' +
+                    JSON.stringify({keydown: !!sample?.start, submitted: !!sample?.submitted,
+                        bufferMatches: last().endsWith(key), focused: el.contains(document.activeElement),
+                        visible: !document.hidden}))), 6000);
                 sample = {key, resolve, timer, start: 0};
             });
         },

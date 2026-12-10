@@ -473,6 +473,15 @@ async fn protocol_download_reads_each_byte_once() {
         .filter_map(|read| read.returned.map(|bytes| (read.offset, bytes)))
         .collect::<Vec<_>>();
     ranges.sort_unstable();
+    // This server omits the limits extension. A short READ should only be
+    // needed for the last range of the file, never for each packet header.
+    assert!(
+        ranges
+            .iter()
+            .take(ranges.len().saturating_sub(1))
+            .all(|(_, n)| *n >= 128 * 1024),
+        "repeated sub-packet tail reads: {ranges:?}"
+    );
     let returned_bytes: usize = ranges.iter().map(|(_, bytes)| bytes).sum();
     assert_eq!(
         returned_bytes,
@@ -710,6 +719,17 @@ async fn protocol_download_handles_repeated_short_reads_without_truncation() {
         read.returned
             .is_some_and(|returned| read.requested > returned && returned == 32 * 1024)
     }));
+    let short_tails = observations
+        .iter()
+        .filter(|read| {
+            read.returned
+                .is_some_and(|n| n < 32 * 1024 && read.offset + (n as u64) < data.len() as u64)
+        })
+        .count();
+    assert!(
+        short_tails <= DOWNLOAD_PIPELINE_HANDLES,
+        "only ranges in flight before observing the server limit should have tails: {short_tails}"
+    );
     session.close().await.unwrap();
 }
 
