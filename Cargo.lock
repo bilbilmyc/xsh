@@ -1096,7 +1096,7 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7260,7 +7260,7 @@ dependencies = [
 
 [[package]]
 name = "xsh-domain"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "chrono",
  "serde",
@@ -7272,7 +7272,7 @@ dependencies = [
 
 [[package]]
 name = "xsh-ftp"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "suppaftp",
@@ -7283,7 +7283,7 @@ dependencies = [
 
 [[package]]
 name = "xsh-rdp"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "cmake",
  "flate2",
@@ -7300,7 +7300,7 @@ dependencies = [
 
 [[package]]
 name = "xsh-security"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2",
@@ -7316,7 +7316,7 @@ dependencies = [
 
 [[package]]
 name = "xsh-sftp"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -7336,7 +7336,7 @@ dependencies = [
 
 [[package]]
 name = "xsh-ssh"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7354,7 +7354,7 @@ dependencies = [
 
 [[package]]
 name = "xsh-storage"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -7366,7 +7366,7 @@ dependencies = [
 
 [[package]]
 name = "xsh-wsl"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "tokio",
