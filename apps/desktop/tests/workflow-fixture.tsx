@@ -16,17 +16,23 @@ import "../src/App.css";
 
 const scenario = new URLSearchParams(location.search).get("case") ?? "appearance";
 const qa = {
-  connections: 0, disconnects: 0, desktops: 0, reads: 0, largestWrite: 0, clipboardWrites: 0,
+  connections: 0, disconnects: 0, desktops: 0, reads: 0, clipboardWrites: 0,
   states: [] as string[], acknowledgements: [] as Array<{ id: string; bytes: number }>,
   writes: [] as Array<{ id: string; text: string }>,
+  outputWrites: [] as number[],
+  holdFirstWrites: 0, heldOutputCallbacks: [] as Array<() => void>,
   exitShell: (_code: number) => {},
   drop: () => {}, output: () => {}, sendOutput: (_bytes: ArrayBuffer) => {}, finishConnect: () => {},
 };
 if (scenario.endsWith("terminal-flow")) {
   const write = Terminal.prototype.write;
   Terminal.prototype.write = function (data, callback) {
-    qa.largestWrite = Math.max(qa.largestWrite, data.length);
-    write.call(this, data, callback);
+    // Ignore the empty WSL startup probe and local messages. Let xterm parse
+    // normally, but allow a test to hold the callback that returns credit.
+    if (!callback || !data.length) return write.call(this, data, callback);
+    qa.outputWrites.push(data.length);
+    const hold = qa.outputWrites.length <= qa.holdFirstWrites;
+    write.call(this, data, hold ? () => qa.heldOutputCallbacks.push(callback) : callback);
   };
 }
 Object.assign(window, {

@@ -214,18 +214,32 @@ with sync_playwright() as playwright:
         page.keyboard.press("ArrowLeft")
         expect(page.locator('input[name="xsh-terminal-theme"][value="xsh-soft-black"]')).to_be_checked()
 
+    def expect_held_output(page, expected_writes, expected_acks):
+        # MessageChannel turns are independent of Playwright's virtual clock.
+        # Until the parser callback returns, this pane must not get another slot.
+        page.wait_for_function("window.__qa.heldOutputCallbacks.length > 0")
+        writes, acks = page.evaluate("[window.__qa.outputWrites, window.__qa.acknowledgements]")
+        assert writes == expected_writes, f"unexpected xterm writes before releasing parser credit: {writes}"
+        assert acks == expected_acks, f"unexpected output credit before releasing parser callback: {acks}"
+
     def terminal_flow(page):
         page.wait_for_function("window.__qa.states.includes('connected')")
         assert page.evaluate("window.__qa.connections") == 1, "opening a terminal must start just one SSH transport"
         page.get_by_role("button", name="切换终端可见性").click()
+        page.evaluate("window.__qa.holdFirstWrites = 1")
         # Two complete backend credit windows while the terminal is hidden.
-        for total in [2 * 1024**2, 4 * 1024**2]:
+        for window in (1, 2):
             page.evaluate(r"""() => {
                 const data = new TextEncoder().encode('log output    \r\n'.repeat(4096)).buffer;
                 for (let i = 0; i < 32; i++) window.__qa.sendOutput(data);
             }""")
-            page.wait_for_function("total => window.__qa.acknowledgements.at(-1)?.bytes === total", arg=total)
-        assert page.evaluate("window.__qa.largestWrite") == 65536, "xterm must be able to yield between backend chunks"
+            if window == 1:
+                # Idle background SSH may coalesce two 64 KiB backend chunks per turn.
+                expect_held_output(page, [128 * 1024], [])
+                page.evaluate("window.__qa.heldOutputCallbacks.shift()()")
+            page.wait_for_function("total => window.__qa.acknowledgements.at(-1)?.bytes === total", arg=window * 2 * 1024**2)
+        writes = page.evaluate("window.__qa.outputWrites")
+        assert max(writes) <= 128 * 1024 and sum(writes) == 4 * 1024**2, f"unexpected SSH write sizes: {writes}"
         page.evaluate(r"""window.__qa.sendOutput(new TextEncoder().encode('done DONE undone\r\n').buffer)""")
         page.get_by_role("button", name="切换终端可见性").click()
         page.clock.install()
@@ -256,19 +270,24 @@ with sync_playwright() as playwright:
         page.wait_for_function("window.__qa.states.at(-1) === 'connected'")
         visibility = page.get_by_role("button", name="切换终端可见性")
         visibility.click()
-        page.clock.install(time=1000000)
-        page.clock.pause_at(2000000)
         page.evaluate(r"""() => {
+            window.__qa.holdFirstWrites = 2;
             const data = new TextEncoder().encode('background log\r\n'.repeat(4096)).buffer;
             for (let i = 0; i < 4; i++) window.__qa.sendOutput(data);
             window.__qa.sendOutput(new TextEncoder().encode('WSL-final-output\r\n').buffer);
         }""")
-        page.clock.run_for(32)
-        assert page.evaluate("window.__qa.acknowledgements.at(-1)?.bytes") == 65536
-        # EOF must also drain the remaining output while the tab is hidden.
-        page.evaluate("window.__qa.exitShell(7)")
-        page.clock.run_for(120)
-        page.clock.resume()
+        chunk = 64 * 1024
+        expect_held_output(page, [chunk], [])
+        page.evaluate("window.__qa.heldOutputCallbacks.shift()()")
+        expect_held_output(page, [chunk, chunk], [{"id": "wsl-1", "bytes": chunk}])
+        # Trigger EOF with one callback outstanding and data still queued.
+        writes = page.evaluate("""() => {
+            const qa = window.__qa;
+            qa.exitShell(7);
+            qa.heldOutputCallbacks.shift()();
+            return qa.outputWrites;
+        }""")
+        assert writes == [chunk] * 4 + [len("WSL-final-output\r\n")], f"WSL output at EOF: {writes}"
         visibility.click()
         expect(page.get_by_role("button", name="重新打开 WSL")).to_be_visible()
         page.evaluate("window.dispatchEvent(new CustomEvent('xsh:terminal-action', {detail: {kind: 'find'}}))")
