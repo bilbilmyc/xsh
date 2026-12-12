@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { BellRing, ChevronDown, FolderOpen, Keyboard, KeyRound, Monitor, Plus, Server, Trash2, X } from "lucide-react";
 import { api } from "../api";
 import { isWindows } from "../platform";
+import { groupPathLabel } from "../session-display";
 import { rollbackUncommittedCredentials } from "../credential-lifecycle";
 import { confirmDialog } from "./DialogHost";
 import { TERMINAL_THEMES } from "../themes";
@@ -29,6 +30,7 @@ interface SessionEditorProps {
   groups: SessionGroup[];
   sessions: SavedSession[];
   session?: SavedSession;
+  initialGroupId?: string;
   initialAddress?: { host: string; port: number; username: string };
   /** Editor flavor: remote-desktop sessions lead with VNC/RDP settings and
    * treat the SSH server purely as the encrypted transport. */
@@ -63,8 +65,9 @@ export function SessionEditor({
   groups,
   sessions,
   session,
+  initialGroupId,
   initialAddress,
-  mode = "ssh",
+  mode = session?.kind ?? "ssh",
   onClose,
   onSaved,
   onSavedAndConnect,
@@ -121,7 +124,10 @@ export function SessionEditor({
   const [proxyAuthEnabled, setProxyAuthEnabled] = useState(
     Boolean(existingProxyAuth),
   );
-  const [groupId, setGroupId] = useState(session?.groupId ?? "");
+  const [groupId, setGroupId] = useState((session ? session.groupId : initialGroupId) ?? "");
+  const groupOptions = useMemo(() => groups.map(group =>
+    <option key={group.id} value={group.id}>{groupPathLabel(group, groups)}</option>
+  ), [groups]);
   const [authType, setAuthType] = useState<AuthType>(
     existingAuthType,
   );
@@ -400,25 +406,9 @@ export function SessionEditor({
         // Direct remote-desktop sessions never open an SSH connection; keep
         // whatever authentication is stored (agent needs no secrets).
         authentication = session?.authentication ?? { type: "agent", identityFingerprint: null };
-      } else if (isFtp) {
-        // FTP only supports password (or anonymous). Anonymous clears any
-        // saved credential reference so the vault does not retain it.
-        if (ftpAnonymous) {
-          authentication = { type: "password", credentialRef: null };
-        } else {
-          let credentialRef =
-            session?.authentication.type === "password"
-              && isLocalCredentialRef(session.authentication.credentialRef)
-              ? session.authentication.credentialRef
-              : null;
-          if (password) {
-            credentialRef = await api.createCredential("password", password);
-            createdCredentialRefs.push(credentialRef);
-          }
-          if (!credentialRef) throw new Error("请输入 FTP 密码，或勾选匿名登录");
-          authentication = { type: "password", credentialRef };
-        }
-      } else if (authType === "password") {
+      } else if (isFtp && ftpAnonymous) {
+        authentication = { type: "password", credentialRef: null };
+      } else if (isFileSession || authType === "password") {
         let credentialRef =
           session?.authentication.type === "password"
             && isLocalCredentialRef(session.authentication.credentialRef)
@@ -428,7 +418,10 @@ export function SessionEditor({
           credentialRef = await api.createCredential("password", password);
           createdCredentialRefs.push(credentialRef);
         }
-        if (!credentialRef) throw new Error("请输入 SSH 密码");
+        if (!credentialRef) {
+          if (isFtp) throw new Error("请输入 FTP 密码，或勾选匿名登录");
+          throw new Error(isFileSession ? "请输入 SFTP 密码" : "请输入 SSH 密码");
+        }
         authentication = { type: "password", credentialRef };
       } else if (authType === "keyboardInteractive") {
         authentication = { type: "keyboardInteractive", credentialRef: null };
@@ -833,7 +826,7 @@ export function SessionEditor({
                 <label className="field"><span>用户名</span><input value={username} onChange={(e) => setUsername(e.target.value)} placeholder={ftpAnonymous ? "anonymous" : "ftpuser"} disabled={ftpAnonymous} /></label>
                 <label className="check-row field-span-2"><span><input type="checkbox" checked={ftpAnonymous} onChange={(e) => setFtpAnonymous(e.target.checked)} />匿名登录（以 anonymous 用户访问公共服务器）</span></label>
               </>}
-              <label className="field field-span-2"><span>所属目录</span><select value={groupId} onChange={(e) => setGroupId(e.target.value)}><option value="">未分类</option>{groups.map((group) => <option value={group.id} key={group.id}>{group.name}</option>)}</select></label>
+              <label className="field field-span-2"><span>所属目录</span><select value={groupId} onChange={(e) => setGroupId(e.target.value)}><option value="">未分类</option>{groupOptions}</select></label>
             </div>
           </div>
 
@@ -864,11 +857,11 @@ export function SessionEditor({
           {kind === "ssh" && remoteDesktopSection}
 
 
-          {isFtp && !ftpAnonymous && (
+          {isFileSession && !(isFtp && ftpAnonymous) && (
             <div className="form-section">
-              <div className="section-heading"><KeyRound size={15} />FTP 密码</div>
-              <p className="section-description">FTP 以明文传输凭据，仅在信任的网络中使用；密码仍保存在本机 XSH 凭据库中。</p>
-              <label className="field"><span>密码 {passwordSaved && <em className="credential-saved-badge">•••••••• 已保存</em>}</span><input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder={passwordSaved ? "留空保持已保存的密码" : "请输入 FTP 密码"} autoComplete="new-password" /></label>
+              <div className="section-heading"><KeyRound size={15} />{isFtp ? "FTP" : "SFTP"} 密码</div>
+              {isFtp && <p className="section-description">FTP 以明文传输凭据，仅在信任的网络中使用；密码仍保存在本机 XSH 凭据库中。</p>}
+              <label className="field"><span>密码 {passwordSaved && <em className="credential-saved-badge">•••••••• 已保存</em>}</span><input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder={passwordSaved ? "留空保持已保存的密码" : isFtp ? "请输入 FTP 密码" : "请输入 SFTP 密码"} autoComplete="new-password" /></label>
             </div>
           )}
 

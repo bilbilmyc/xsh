@@ -151,11 +151,25 @@ if (scenario === "workspace-tools") {
 }
 if (scenario === "session-moves") {
   Object.assign(Reflect.get(window, "__TAURI_INTERNALS__"), { metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } } });
-  api.listGroups = async () => ["first", "second"].map((id, sortOrder) => ({
-    id, name: id, parentId: null, color: null, sortOrder, createdAt: "", updatedAt: "",
+  api.listGroups = async () => [
+    { id: "first", name: "生产", parentId: null },
+    { id: "second", name: "测试", parentId: null },
+    { id: "region", name: "华东", parentId: "first" },
+    { id: "nested", name: "应用", parentId: "region" },
+    { id: "other", name: "应用", parentId: "second" },
+  ].map((group, sortOrder) => ({
+    ...group, color: null, sortOrder, createdAt: "", updatedAt: "",
   }));
   let saved = ["a", "b", "c", "d"].map((id): SavedSession => ({ ...session, kind: "ssh", remoteDesktop: null, id, name: id }));
   api.listSessions = async () => saved;
+  api.listSshAgentKeys = async () => [];
+  api.createCredential = async () => "xsh-local/fixture-only";
+  api.createSession = async draft => {
+    if (draft.kind === "sftp" && draft.authentication.type !== "password") throw new Error("SFTP requires a password");
+    const created = { ...draft, id: crypto.randomUUID(), createdAt: "", updatedAt: "" };
+    saved = [...saved, created];
+    return created;
+  };
   api.updateSession = async (id, draft) => {
     const updated = { ...draft, id, createdAt: "", updatedAt: "" };
     saved = saved.map(item => item.id === id ? updated : item);

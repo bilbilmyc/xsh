@@ -298,6 +298,10 @@ function WindowControls() {
   );
 }
 
+type SessionEditorState =
+  | { session: SavedSession }
+  | { mode: SavedSession["kind"]; initialGroupId?: string; initialAddress?: QuickConnectAddress };
+
 type GroupEditorState =
   | { mode: "create"; parentId: string | null }
   | { mode: "rename"; group: SessionGroup };
@@ -426,13 +430,9 @@ function App() {
   const [sessions, setSessions] = useState<SavedSession[]>([]);
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
-  const [editorSession, setEditorSession] = useState<SavedSession | null | undefined>();
-  const [createKind, setCreateKind] = useState<SavedSession["kind"]>("ssh");
-  const [quickConnectAddress, setQuickConnectAddress] = useState<QuickConnectAddress | null>(null);
-  const openNewSessionEditor = (kind: SavedSession["kind"]) => {
-    setQuickConnectAddress(null);
-    setCreateKind(kind);
-    setEditorSession(null);
+  const [sessionEditor, setSessionEditor] = useState<SessionEditorState | null>(null);
+  const openNewSessionEditor = (mode: SavedSession["kind"], initialGroupId?: string) => {
+    setSessionEditor({ mode, initialGroupId });
   };
   const openSshSessionEditor = () => openNewSessionEditor("ssh");
   const openRemoteDesktopEditor = () => openNewSessionEditor("remoteDesktop");
@@ -1062,7 +1062,7 @@ function App() {
   }, []);
 
   const handleEditSession = useCallback((session: SavedSession) => {
-    setEditorSession(session);
+    setSessionEditor({ session });
   }, []);
 
   const openSession = (session: SavedSession, options?: { forceNew?: boolean }) => {
@@ -1498,7 +1498,7 @@ function App() {
         favorite: false,
       }));
       await refresh();
-      setEditorSession(duplicated);
+      handleEditSession(duplicated);
       setToast(`已复制会话：${duplicated.name}`);
     } catch (error) {
       setToast(`复制会话失败：${String(error)}`);
@@ -1712,7 +1712,7 @@ function App() {
   // being removed and re-added on every tab state change and modal toggle.
   const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || paletteVisible) return;
-      if (event.key === "F1" && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !isDialogOpen() && editorSession === undefined && !settingsVisible && !guideVisible) {
+      if (event.key === "F1" && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !isDialogOpen() && !sessionEditor && !settingsVisible && !guideVisible) {
         event.preventDefault();
         openGuide();
         return;
@@ -1726,7 +1726,7 @@ function App() {
       if (!IS_MACOS && preferences.terminalShortcutMode === "remote-first" && terminalHasFocus) return;
       const key = event.key.toLowerCase();
       const chromeShift = IS_MACOS ? !event.shiftKey : event.shiftKey;
-      const hasOverlay = isDialogOpen() || editorSession !== undefined || settingsVisible || sshConfigVisible ||
+      const hasOverlay = isDialogOpen() || sessionEditor !== null || settingsVisible || sshConfigVisible ||
         commandCenterVisible || historyVisible || diagnosticSession !== null || groupEditor !== null ||
         workspaceManagerVisible || sessionFileDialog !== null || connectionManagerVisible || batchEditorSessions.length > 0 || portForwardVisible || remoteDesktopVisible ||
         batchCommandVisible || transferManagerVisible || onboardingVisible || guideVisible || tabContextMenu !== null;
@@ -1949,7 +1949,7 @@ function App() {
         { label: "查找…", separatorBefore: true, shortcut: "Ctrl+Shift+F", disabled: !activeTab, onClick: () => runTerminalAction("find") },
         { label: "清空屏幕", disabled: !activeTab, onClick: () => runTerminalAction("clear") },
         { label: "重命名当前标签…", separatorBefore: true, disabled: !activeTab, onClick: () => activeTab && renameTab(activeTab) },
-        { label: "编辑当前会话…", disabled: !activeTab, onClick: () => activeTab && setEditorSession(activeTab.session) },
+        { label: "编辑当前会话…", disabled: !activeTab, onClick: () => activeTab && handleEditSession(activeTab.session) },
       ],
     },
     {
@@ -1984,7 +1984,7 @@ function App() {
         { label: "AI 分析选中的报错", disabled: !activeTab || activeTab.session.kind === "remoteDesktop", onClick: () => runTerminalAction("aiDiagnose") },
         { label: "发送键盘输入到所有会话", separatorBefore: true, checked: broadcastEnabled, disabled: tabs.length === 0, onClick: () => setBroadcastEnabled((value) => !value) },
         { label: wslFiles ? "打开 WSL 文件目录" : "SFTP 文件传输", checked: sftpVisible, disabled: !terminalAvailable, onClick: openSessionFiles },
-        { label: "会话自动化…", separatorBefore: true, disabled: !activeTab, onClick: () => activeTab && setEditorSession(activeTab.session) },
+        { label: "会话自动化…", separatorBefore: true, disabled: !activeTab, onClick: () => activeTab && handleEditSession(activeTab.session) },
         { label: "连接管理器…", palette: "connections", onClick: () => setConnectionManagerVisible(true) },
         { label: "传输管理器…", palette: "transfer queue 上传 下载", onClick: () => openTransferManager() },
         { label: "连接诊断…", disabled: !activeTab || wslFiles, onClick: () => activeTab && void runDiagnostic(activeTab.session) },
@@ -2069,7 +2069,7 @@ function App() {
         {!sidebarVisible && <button className="workbench-icon-button" onClick={toggleSidebar}
           aria-label="显示会话管理器" title="显示会话管理器"><PanelLeftOpen size={17} /></button>}
         <MenuBar menus={menuBarMenus} />
-        <QuickConnect sessions={sessions} onOpen={openSession} onCreate={address => { openSshSessionEditor(); setQuickConnectAddress(address); }} />
+        <QuickConnect sessions={sessions} onOpen={openSession} onCreate={initialAddress => setSessionEditor({ mode: "ssh", initialAddress })} />
         <button className="workbench-icon-button" aria-label="工作区操作面板" title={IS_MACOS ? "工作区操作面板 (⌘⇧K)" : "工作区操作面板 (Ctrl+Shift+K)"} onClick={() => setPaletteVisible(true)}><Search size={16} /></button>
         <WindowControls />
       </header>
@@ -2161,10 +2161,9 @@ function App() {
           onOpen={openSession}
           onOpenGroup={openGroupSessions}
           onDiagnose={(session) => void runDiagnostic(session)}
-          onEdit={(session) => setEditorSession(session)}
-          onCreateSession={openSshSessionEditor}
+          onEdit={handleEditSession}
+          onCreateSession={openNewSessionEditor}
           onImportSshConfig={() => setSshConfigVisible(true)}
-          onCreateRemoteDesktop={openRemoteDesktopEditor}
           onCreateGroup={createGroup}
           onDuplicate={duplicateSession}
           onToggleFavorite={toggleFavorite}
@@ -2368,7 +2367,7 @@ function App() {
               { label: "复制当前连接", onClick: () => duplicateTab(contextTab.id) },
               { label: "重命名标签", onClick: () => renameTab(contextTab) },
               { label: "设置标签颜色", onClick: () => setTabColor(contextTab) },
-              { label: "编辑会话", onClick: () => setEditorSession(contextTab.session) },
+              { label: "编辑会话", onClick: () => handleEditSession(contextTab.session) },
               {
                 label: contextTab.locked ? "解锁标签" : "锁定标签",
                 onClick: () => toggleTabLocked(contextTab.id),
@@ -2613,14 +2612,12 @@ function App() {
         />
       )}
 
-      {editorSession !== undefined && (
+      {sessionEditor && (
         <SessionEditor
           groups={groups}
           sessions={sessions}
-          mode={editorSession?.kind ?? createKind}
-          session={editorSession ?? undefined}
-          initialAddress={editorSession ? undefined : quickConnectAddress ?? undefined}
-          onClose={() => { setEditorSession(undefined); setQuickConnectAddress(null); }}
+          {...sessionEditor}
+          onClose={() => setSessionEditor(null)}
           onSaved={async (saved) => {
             // SessionEditor returns the fully persisted session, including the
             // new credentialRef. Replace the in-memory tab snapshot before
@@ -2638,13 +2635,13 @@ function App() {
                   : tab,
               ),
             );
-            setEditorSession(undefined);
+            setSessionEditor(null);
 
             await refresh();
             setToast(`已保存会话：${saved.name}。`);
           }}
           onSavedAndConnect={async (saved) => {
-            setEditorSession(undefined);
+            setSessionEditor(null);
 
             await refresh();
             openSession(saved);
@@ -2653,7 +2650,7 @@ function App() {
           onDeleted={async (sessionId) => {
             const deletedTab = tabs.find((tab) => tab.session.id === sessionId);
             if (deletedTab) closeTab(deletedTab.id, true);
-            setEditorSession(undefined);
+            setSessionEditor(null);
             await refresh();
             setToast("会话已删除，关联的 XSH 本地凭据已清理。");
           }}

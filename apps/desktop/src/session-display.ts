@@ -1,4 +1,18 @@
-import type { SavedSession } from "./types";
+import type { SavedSession, SessionGroup } from "./types";
+
+export function groupPathLabel(group: SessionGroup, groups: SessionGroup[]): string {
+  const names = [group.name];
+  let parentId = group.parentId;
+  const visited = new Set<string>([group.id]);
+  while (parentId && !visited.has(parentId)) {
+    visited.add(parentId);
+    const parent = groups.find((candidate) => candidate.id === parentId);
+    if (!parent) break;
+    names.unshift(parent.name);
+    parentId = parent.parentId;
+  }
+  return names.join(" / ");
+}
 
 export function sessionEndpoint(session: SavedSession): string {
   if (session.kind === "wsl") {

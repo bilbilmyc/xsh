@@ -1,4 +1,4 @@
-import { sessionEndpoint } from "../session-display";
+import { groupPathLabel, sessionEndpoint } from "../session-display";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Check,
@@ -38,10 +38,9 @@ interface SessionSidebarProps {
   onOpenGroup: (group: SessionGroup) => void;
   onDiagnose: (session: SavedSession) => void;
   onEdit: (session: SavedSession) => void;
-  onCreateSession: () => void;
+  onCreateSession: (kind: SavedSession["kind"], groupId?: string) => void;
   onImportSshConfig: () => void;
   onCollapse?: () => void;
-  onCreateRemoteDesktop: () => void;
   onCreateGroup: (parentId: string | null) => void;
   onDuplicate: (session: SavedSession) => void;
   onToggleFavorite: (session: SavedSession) => void;
@@ -79,7 +78,6 @@ export function SessionSidebar({
   onCreateSession,
   onImportSshConfig,
   onCollapse,
-  onCreateRemoteDesktop,
   onCreateGroup,
   onDuplicate,
   onToggleFavorite,
@@ -221,6 +219,11 @@ export function SessionSidebar({
       else next.add(groupId);
       return next;
     });
+  };
+
+  const createInGroup = (groupId: string, kind: SavedSession["kind"] = "ssh") => {
+    if (collapsed.has(groupId)) toggleGroup(groupId);
+    onCreateSession(kind, groupId);
   };
 
   const showSidebarMenu = (event: React.MouseEvent) => {
@@ -670,7 +673,7 @@ export function SessionSidebar({
     const groupSessions = visibleSessions.filter((session) => session.groupId === group.id);
     const isExpanded = !collapsed.has(group.id);
     return (
-      <div key={group.id} className="group-block">
+      <div key={group.id} className="group-block" onContextMenu={(event) => showGroupMenu(event, group)}>
         <div
           className={`group-row xsh-group-drop-target ${dragOverGroupId === group.id ? "drag-over" : ""}`}
           data-xsh-drop-group={group.id}
@@ -679,7 +682,6 @@ export function SessionSidebar({
           onPointerEnter={(event) => handlePointerDragEnter(event, group.id)}
           onDragLeave={() => setDragOverGroupId((current) => current === group.id ? null : current)}
           onDrop={(event) => moveDraggedSession(event, group.id)}
-          onContextMenu={(event) => showGroupMenu(event, group)}
         >
           <button
             className="group-toggle"
@@ -694,6 +696,15 @@ export function SessionSidebar({
             {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
             <Folder size={14} style={{ color: group.color ?? undefined }} />
             <span>{group.name}</span>
+          </button>
+          <button
+            type="button"
+            className="group-add"
+            title="在此目录新建会话"
+            aria-label={`在「${group.name}」中新建会话`}
+            onClick={() => createInGroup(group.id)}
+          >
+            <Plus size={14} />
           </button>
           <button className="group-more" onClick={(event) => showGroupMenu(event, group)} title="目录操作">
             <MoreHorizontal size={13} />
@@ -725,9 +736,9 @@ export function SessionSidebar({
   let contextItems: ContextMenuItem[] = [];
   if (contextTarget?.type === "sidebar") {
     contextItems = [
-      { label: "新建会话主机", onClick: onCreateSession },
+      { label: "新建会话主机", onClick: () => onCreateSession("ssh") },
       { label: "从 SSH 配置导入…", onClick: onImportSshConfig },
-      { label: "新建远程桌面（VNC/RDP）", onClick: onCreateRemoteDesktop },
+      { label: "新建远程桌面（VNC/RDP）", onClick: () => onCreateSession("remoteDesktop") },
       { label: "新建目录", onClick: () => onCreateGroup(null) },
     ];
   } else if (contextTarget?.type === "session") {
@@ -752,10 +763,12 @@ export function SessionSidebar({
     const group = contextTarget.group;
     const sessionCount = countGroupSessions(group.id, groups, sessions);
     contextItems = [
+      { label: "新建会话", onClick: () => createInGroup(group.id) },
+      { label: "新建远程桌面（VNC/RDP）", onClick: () => createInGroup(group.id, "remoteDesktop") },
       ...(sessionCount > 0
-        ? [{ label: `打开目录内全部会话（${sessionCount}）`, onClick: () => onOpenGroup(group) }]
+        ? [{ label: `打开目录内全部会话（${sessionCount}）`, onClick: () => onOpenGroup(group), separatorBefore: true }]
         : []),
-      { label: "新建子目录", onClick: () => onCreateGroup(group.id) },
+      { label: "新建子目录", onClick: () => onCreateGroup(group.id), separatorBefore: true },
       { label: "重命名目录", onClick: () => onRenameGroup(group) },
       { label: "删除目录", onClick: () => onDeleteGroup(group), danger: true, separatorBefore: true },
     ];
@@ -770,7 +783,7 @@ export function SessionSidebar({
     >
       <header className="host-library-header">
         <h2>会话目录</h2>
-        <button type="button" className="host-create" aria-label="新建会话" onClick={onCreateSession}><Plus size={14} />新建</button>
+        <button type="button" className="host-create" aria-label="新建会话" onClick={() => onCreateSession("ssh")}><Plus size={14} />新建</button>
         <button type="button" className="host-collapse" aria-label="从 SSH 配置导入" title="从 SSH 配置导入" onClick={onImportSshConfig}><FileInput size={16} /></button>
         {onCollapse && <button type="button" className="host-collapse" aria-label="收起会话侧栏" title="收起会话侧栏" onClick={onCollapse}><PanelLeftClose size={16} /></button>}
       </header>
@@ -876,7 +889,7 @@ export function SessionSidebar({
           )}
           {visibleSessions.length === 0 && <div className="host-library-empty">
             <span>{normalizedQuery ? "没有匹配的会话" : "尚未保存会话"}</span>
-            <button type="button" onClick={normalizedQuery ? () => { setQuery(""); searchRef.current?.focus(); } : onCreateSession}>{normalizedQuery ? "清空搜索" : "添加会话"}</button>
+            <button type="button" onClick={normalizedQuery ? () => { setQuery(""); searchRef.current?.focus(); } : () => onCreateSession("ssh")}>{normalizedQuery ? "清空搜索" : "添加会话"}</button>
             {!normalizedQuery && <button type="button" onClick={onImportSshConfig}>从 SSH 配置导入</button>}
           </div>}
         </section>
@@ -926,20 +939,6 @@ export function SessionSidebar({
       />
     </aside>
   );
-}
-
-function groupPathLabel(group: SessionGroup, groups: SessionGroup[]): string {
-  const names = [group.name];
-  let parentId = group.parentId;
-  const visited = new Set<string>([group.id]);
-  while (parentId && !visited.has(parentId)) {
-    visited.add(parentId);
-    const parent = groups.find((candidate) => candidate.id === parentId);
-    if (!parent) break;
-    names.unshift(parent.name);
-    parentId = parent.parentId;
-  }
-  return names.join(" / ");
 }
 
 function clampSidebarWidth(width: number): number {
