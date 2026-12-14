@@ -754,12 +754,6 @@ select {
   background: rgba(255, 255, 255, 0.025);
 }
 
-.group-row.drag-over {
-  border: 1px solid rgba(57, 184, 214, 0.55);
-  background: rgba(31, 128, 151, 0.2);
-  box-shadow: 0 0 0 1px rgba(57, 184, 214, 0.12) inset;
-}
-
 .group-toggle {
   min-width: 0;
   flex: 1;
@@ -801,11 +795,6 @@ select {
   padding-right: 0;
   border-left: 1px solid rgba(93, 122, 143, 0.28);
   background: linear-gradient(90deg, rgba(29, 53, 67, 0.16), transparent 34px);
-}
-
-.group-children.drag-over {
-  border-left-color: rgba(57, 184, 214, 0.72);
-  background: linear-gradient(90deg, rgba(31, 128, 151, 0.28), rgba(31, 128, 151, 0.06) 72%, transparent);
 }
 
 /* Keep hosts visually nested under their owning folder instead of aligning them
@@ -869,11 +858,6 @@ select {
 
 .session-row:active {
   cursor: grabbing;
-}
-
-.session-row.dragging {
-  outline: 1px dashed rgba(89, 209, 236, 0.55);
-  outline-offset: -2px;
 }
 
 .session-row.active {
@@ -975,12 +959,6 @@ select {
   margin-top: 6px;
   border: 1px solid transparent;
   border-radius: 6px;
-}
-
-.ungrouped-block.drag-over {
-  border-color: rgba(57, 184, 214, 0.55);
-  background: rgba(31, 128, 151, 0.12);
-  box-shadow: 0 0 0 1px rgba(57, 184, 214, 0.1) inset;
 }
 
 .ungrouped-title {

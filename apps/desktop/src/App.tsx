@@ -62,7 +62,7 @@ import { loadCommandHistory, recordCommandHistory, saveCommandHistory, type Comm
 import { loadQuickCommandBar, saveQuickCommandBar, type QuickCommandItem } from "./quick-command-bar";
 import { applyPreferences, loadPreferences, savePreferences, toSftpTransferPolicy, type AppPreferences } from "./preferences";
 import { isMacOS, isWindows } from "./platform";
-import { sessionEndpoint } from "./session-display";
+import { groupSubtreeIds, sessionEndpoint } from "./session-display";
 import {
   type NamedWorkspace,
   type WorkspacePaneLayout,
@@ -1103,17 +1103,7 @@ function App() {
   };
 
   const openGroupSessions = async (group: SessionGroup) => {
-    const includedGroupIds = new Set([group.id]);
-    let changed = true;
-    while (changed) {
-      changed = false;
-      groups.forEach((candidate) => {
-        if (candidate.parentId && includedGroupIds.has(candidate.parentId) && !includedGroupIds.has(candidate.id)) {
-          includedGroupIds.add(candidate.id);
-          changed = true;
-        }
-      });
-    }
+    const includedGroupIds = groupSubtreeIds(group.id, groups);
     const members = sessions.filter((session) => session.groupId && includedGroupIds.has(session.groupId));
     const groupSessions = members.filter(session => session.kind !== "wsl" || isWindows());
     const unavailable = members.length - groupSessions.length;
@@ -1407,6 +1397,18 @@ function App() {
     setToast(`目录已重命名为：${draft.name}`);
   };
 
+  const moveGroup = async (group: SessionGroup, parentId: string | null) => {
+    try {
+      const { id, name, color, sortOrder } = group;
+      const updated = await api.updateGroup(id, { parentId, name, color, sortOrder });
+      setGroups(current => current.map(item => item.id === id ? updated : item));
+      return true;
+    } catch (error) {
+      setToast(`移动目录失败：${String(error)}`);
+      return false;
+    }
+  };
+
   const deleteGroup = async (group: SessionGroup) => {
     if (!(await confirmDialog({
       title: "删除目录",
@@ -1428,6 +1430,7 @@ function App() {
   const sessionDraft = (session: SavedSession, overrides: Partial<SessionDraft> = {}): SessionDraft => ({
     kind: session.kind ?? "ssh",
     wsl: session.wsl ?? null,
+    ftp: session.ftp ?? null,
     groupId: session.groupId,
     name: session.name,
     host: session.host,
@@ -1472,22 +1475,25 @@ function App() {
       setToast("选中的会话已经位于该目录。");
       return atDestination;
     }
-    const subject = changed.length === 1 ? `会话“${changed[0].name}”` : `${changed.length} 个会话`;
-    let message = `${subject}已移到${groupId ? "目录" : "未分类"}。`;
+    const moved = new Map<string, SavedSession>();
     try {
       for (const session of changed) {
-        await api.updateSession(session.id, sessionDraft(session, { groupId }));
+        const saved = await api.updateSession(session.id, sessionDraft(session, { groupId }));
+        moved.set(session.id, saved);
         atDestination.add(session.id);
       }
     } catch (error) {
-      message = selectedSessions.length === 1 ? `移动会话失败：${String(error)}` : `批量移动未完全完成：${String(error)}`;
+      setToast(selectedSessions.length === 1 ? `移动会话失败：${String(error)}` : `批量移动未完全完成：${String(error)}`);
     }
-    try {
-      await refresh();
-    } catch (error) {
-      message += ` 刷新会话列表失败：${String(error)}`;
+    // Apply only confirmed writes, including the successful part of a batch.
+    // Open tabs also need the new parent when they later save profile changes.
+    if (moved.size) {
+      setSessions(current => current.map(session => moved.get(session.id) ?? session));
+      setTabs(current => current.map(tab => {
+        const session = moved.get(tab.session.id);
+        return session ? { ...tab, session } : tab;
+      }));
     }
-    setToast(message);
     return atDestination;
   };
 
@@ -2169,6 +2175,7 @@ function App() {
           onToggleFavorite={toggleFavorite}
           onDeleteSession={deleteSession}
           onMoveSessions={moveSessionsToGroup}
+          onMoveGroup={moveGroup}
           onSetFavorite={setSessionsFavorite}
           onDeleteSessions={deleteSessions}
           onBatchEdit={(selected) => setBatchEditorSessions(selected)}

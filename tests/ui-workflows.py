@@ -415,8 +415,116 @@ with sync_playwright() as playwright:
         expect(editor.get_by_label("主机", exact=True)).to_have_value("new.example.com")
         expect(group).to_have_value("")
 
+    def select_sessions_quietly(page):
+        sidebar = page.locator(".session-sidebar")
+        first = sidebar.locator('[data-session-id="a"]')
+        y = first.bounding_box()["y"]
+        for session_id in ["a", "b", "c", "b"]:
+            sidebar.locator(f'[data-session-id="{session_id}"]').click(modifiers=["Control"])
+            expect(page.get_by_role("menu")).to_have_count(0)
+            assert first.bounding_box()["y"] == y, "Ctrl selection shifted the list"
+            expect(sidebar.locator(".session-batch-toolbar")).to_have_count(0)
+        expect(sidebar.locator('.session-row[aria-pressed="true"]')).to_have_count(2)
+        first.click(button="right")
+        expect(page.get_by_role("menuitem", name="批量编辑选中的 2 个会话")).to_be_visible()
+        page.get_by_role("menuitem", name="移动到目录…").click()
+        page.get_by_label("目标目录").select_option("nested")
+        page.get_by_role("button", name="移动", exact=True).click()
+        moved = sidebar.locator('.group-children[data-xsh-drop-group="nested"]')
+        expect(moved.locator('.session-row strong')).to_have_text(["a", "c"])
+        expect(sidebar.locator('.session-row[aria-pressed="true"]')).to_have_count(0)
+        assert page.evaluate("window.__qa.connections") == 0
+
+    def move_session_groups(page):
+        sidebar = page.locator(".session-sidebar")
+        first = sidebar.locator('.group-row[data-xsh-drop-group="first"]')
+        second = sidebar.locator('.group-row[data-xsh-drop-group="second"]')
+        nested = sidebar.locator('.group-row[data-xsh-drop-group="nested"]')
+        row = sidebar.locator('[data-session-id="a"]')
+        row.drag_to(nested)
+        second.locator(".group-toggle").click()
+        first.locator(".group-toggle").drag_to(second)
+        subtree = sidebar.locator('.group-children[data-xsh-drop-group="second"]')
+        expect(subtree.locator('.group-row[data-xsh-drop-group="first"]')).to_be_visible()
+        expect(subtree.locator('[data-session-id="a"]')).to_be_visible()
+        first.locator(".group-toggle").drag_to(nested)
+        expect(subtree.locator('[data-session-id="a"]')).to_be_visible()
+        first.click(button="right")
+        page.get_by_role("menuitem", name="移动目录…").click()
+        target = page.get_by_label("目标目录")
+        expect(target.locator('option[value="nested"], option[value="region"], option[value="first"]')).to_have_count(0)
+        target.select_option("other")
+        page.get_by_role("button", name="移动", exact=True).click()
+        expect(sidebar.locator('.group-children[data-xsh-drop-group="other"] [data-session-id="a"]')).to_be_visible()
+        first.locator(".group-toggle").drag_to(sidebar.locator(".sidebar-footer"))
+        expect(subtree.locator('[data-session-id="a"]')).to_have_count(0)
+        expect(sidebar.locator('.group-children[data-xsh-drop-group="nested"] [data-session-id="a"]')).to_be_visible()
+        saved = page.evaluate("async () => (await (await import('/src/api.ts')).api.listGroups()).find(g => g.id === 'first')")
+        assert saved["parentId"] is None and saved["color"] == "#39b8d6" and saved["sortOrder"] == 0
+        assert page.evaluate("window.__qa.connections") == 0
+
+    def precise_session_drag(page):
+        sidebar = page.locator(".session-sidebar")
+        row = sidebar.locator('[data-session-id="a"]')
+        other = sidebar.locator('[data-session-id="b"]')
+        nested = sidebar.locator('.group-row[data-xsh-drop-group="nested"]')
+        other.drag_to(nested)
+        row.drag_to(other)
+        ungrouped = sidebar.locator('.ungrouped-block [data-session-id="a"]')
+        expect(ungrouped).to_be_visible()
+
+        def point_at(locator):
+            box = locator.bounding_box()
+            page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, steps=6)
+
+        point_at(row)
+        page.mouse.down()
+        point_at(nested)
+        expect(sidebar.locator(".group-row.drag-over")).to_have_count(1)
+        expect(page.locator(".session-drag-preview")).to_contain_text("生产 / 华东 / 应用")
+        page.screenshot(path=str(out / "session-drag.png"), clip={"x": 0, "y": 34, "width": 440, "height": 460})
+        point_at(other)
+        expect(sidebar.locator(".drag-over")).to_have_count(0)
+        expect(page.locator(".session-drag-preview")).not_to_contain_text("生产 / 华东 / 应用")
+        point_at(nested)
+        page.keyboard.press("Escape")
+        page.mouse.up()
+        expect(ungrouped).to_be_visible()
+        expect(sidebar.locator(".drag-over")).to_have_count(0)
+        expect(page.locator(".session-drag-preview")).not_to_be_visible()
+        row.drag_to(nested)
+        expect(ungrouped).to_have_count(0)
+        row.drag_to(sidebar.locator(".ungrouped-title"))
+        expect(ungrouped).to_be_visible()
+        expect(nested.locator(".group-toggle")).to_have_attribute("aria-expanded", "true")
+        nested.locator(".group-toggle").click()
+        expect(nested.locator(".group-toggle")).to_have_attribute("aria-expanded", "false")
+        assert page.evaluate("window.__qa.connections") == 0
+
+    def session_drag_scroll(page):
+        sidebar = page.locator(".session-sidebar")
+        tree = sidebar.locator(".session-tree")
+        tree.evaluate("node => node.style.maxHeight = '170px'")
+        row = sidebar.locator('[data-session-id="d"]')
+        row.scroll_into_view_if_needed()
+        row.hover()
+        page.mouse.down()
+        box = tree.bounding_box()
+        page.mouse.move(box["x"] + 90, box["y"] + 3, steps=5)
+        page.wait_for_function("document.querySelector('.session-tree').scrollTop === 0")
+        destination = sidebar.locator('.group-row[data-xsh-drop-group="first"]')
+        header = destination.bounding_box()
+        page.mouse.move(header["x"] + 90, header["y"] + 12)
+        expect(destination).to_have_class("group-row drag-over")
+        page.mouse.up()
+        expect(sidebar.locator('.group-children[data-xsh-drop-group="first"] [data-session-id="d"]')).to_have_count(1)
+        ftp = page.evaluate("async () => (await (await import('/src/api.ts')).api.listSessions()).find(s => s.id === 'd').ftp")
+        assert ftp == {"anonymous": True, "passive": True}, "moving a file session lost its FTP profile"
+
     def consecutive_session_moves(page, drag):
         sidebar = page.locator(".session-sidebar")
+        if not drag:
+            sidebar.get_by_role("button", name="多选会话").click()
         for batch, destination in [(("a", "b"), "first"), (("c", "d"), "second")]:
             for session_id in batch:
                 row = sidebar.locator(f'[data-session-id="{session_id}"]')
@@ -445,6 +553,7 @@ with sync_playwright() as playwright:
             };
         }""")
         sidebar = page.locator(".session-sidebar")
+        sidebar.get_by_role("button", name="多选会话").click()
         for session_id in ["a", "b", "c"]:
             sidebar.locator(f'[data-session-id="{session_id}"]').click(modifiers=["Control"])
         move = sidebar.get_by_role("combobox", name="批量移动到目录")
@@ -1121,6 +1230,10 @@ with sync_playwright() as playwright:
 
     run("session creation uses the exact folder and honors manual overrides", "session-moves", create_session_in_group)
     run("folder defaults do not leak to editing, global creation or quick connect", "session-moves", session_group_defaults)
+    run("Ctrl clicks leave rows stationary and actions appear on right click", "session-moves", select_sessions_quietly)
+    run("folders move with their subtree, reject cycles and return to root", "session-moves", move_session_groups)
+    run("only explicit targets accept drops and Escape cancels a drag", "session-moves", precise_session_drag)
+    run("edge scrolling reaches offscreen folders and moves preserve FTP settings", "session-moves", session_drag_scroll)
     run("consecutive Ctrl selections move separate batches via dropdown", "session-moves", lambda page: consecutive_session_moves(page, False))
     run("consecutive Ctrl selections move separate batches via drag", "session-moves", lambda page: consecutive_session_moves(page, True))
     run("partial move keeps pending sessions selected for retry", "session-moves", retry_session_move)

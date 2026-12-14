@@ -28,6 +28,8 @@ pub enum StorageError {
     SessionNotFound(SessionId),
     #[error("session group not found: {0}")]
     GroupNotFound(GroupId),
+    #[error("不能将目录移入自身或其子目录")]
+    GroupCycle,
     #[error("确认期间 {host}:{port} 的已信任主机密钥已变化，请重新核对指纹")]
     ConflictingHostKey { host: String, port: u16 },
     #[error("{0}")]
@@ -108,9 +110,17 @@ impl SessionRepository {
     pub fn update_group(&self, id: GroupId, draft: SessionGroupDraft) -> Result<SessionGroup> {
         let updated_at = Utc::now();
         let connection = self.connection()?;
+        // Check the new parent's ancestry in the write itself. UNION also
+        // terminates if a pre-existing cycle is encountered.
         let changed = connection.execute(
-            "UPDATE session_groups SET parent_id = ?2, name = ?3, color = ?4,
-             sort_order = ?5, updated_at = ?6 WHERE id = ?1",
+            "WITH RECURSIVE ancestors(id) AS (
+                 SELECT ?2
+                 UNION
+                 SELECT g.parent_id FROM session_groups g JOIN ancestors a ON g.id = a.id
+             )
+             UPDATE session_groups SET parent_id = ?2, name = ?3, color = ?4,
+             sort_order = ?5, updated_at = ?6
+             WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM ancestors WHERE id = ?1)",
             params![
                 id.to_string(),
                 draft.parent_id.map(|value| value.to_string()),
@@ -120,11 +130,12 @@ impl SessionRepository {
                 updated_at.to_rfc3339(),
             ],
         )?;
-        if changed == 0 {
-            return Err(StorageError::GroupNotFound(id));
-        }
         drop(connection);
-        self.get_group(id)?.ok_or(StorageError::GroupNotFound(id))
+        let group = self.get_group(id)?.ok_or(StorageError::GroupNotFound(id))?;
+        if changed == 0 {
+            return Err(StorageError::GroupCycle);
+        }
+        Ok(group)
     }
 
     pub fn delete_group(&self, id: GroupId) -> Result<Vec<SavedSession>> {
@@ -1371,6 +1382,42 @@ mod tests {
             tags_by_id.get(&second.id),
             Some(&vec!["dashboards".into(), "metrics".into()])
         );
+    }
+
+    #[test]
+    fn moving_groups_preserves_the_subtree_and_rejects_cycles() {
+        let repository = SessionRepository::in_memory().unwrap();
+        let folder = |name: &str, parent_id| SessionGroupDraft {
+            parent_id,
+            name: name.into(),
+            color: Some("#39b8d6".into()),
+            sort_order: 4,
+        };
+        let root = repository.create_group(folder("Root", None)).unwrap();
+        let web = repository.create_group(folder("Web", None)).unwrap();
+        let app = repository
+            .create_group(folder("App", Some(web.id)))
+            .unwrap();
+        let session = repository.create_session(draft(Some(app.id))).unwrap();
+        let moved = repository
+            .update_group(web.id, folder("Web", Some(root.id)))
+            .unwrap();
+        assert_eq!(moved.parent_id, Some(root.id));
+        assert_eq!(moved.color, web.color);
+        assert_eq!(moved.sort_order, web.sort_order);
+        for target in [root.id, web.id, app.id] {
+            assert!(matches!(
+                repository.update_group(root.id, folder("Root", Some(target))),
+                Err(StorageError::GroupCycle)
+            ));
+        }
+        assert_eq!(repository.get_group(root.id).unwrap(), Some(root));
+        let restored = repository
+            .update_group(web.id, folder("Web", None))
+            .unwrap();
+        assert_eq!(restored.parent_id, None);
+        assert_eq!(repository.get_group(app.id).unwrap(), Some(app));
+        assert_eq!(repository.get_session(session.id).unwrap(), Some(session));
     }
 
     #[test]

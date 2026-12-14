@@ -1,4 +1,4 @@
-import { groupPathLabel, sessionEndpoint } from "../session-display";
+import { groupPath, groupPathLabel, groupSubtreeIds, sessionEndpoint } from "../session-display";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Check,
@@ -22,6 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
+import { SessionMoveDialog, useSessionTreeDrag, type MoveSource } from "./SessionTreeMove";
 import type { SavedSession, SessionGroup } from "../types";
 import { IS_MACOS } from "../platform";
 import { formatActivitySummary, primaryActivityState, SESSION_ACTIVITY_LABELS, type SessionActivitySummary } from "../session-activity";
@@ -46,6 +47,7 @@ interface SessionSidebarProps {
   onToggleFavorite: (session: SavedSession) => void;
   onDeleteSession: (session: SavedSession) => void;
   onMoveSessions: (sessions: SavedSession[], groupId: string | null) => Promise<Set<string>>;
+  onMoveGroup: (group: SessionGroup, parentId: string | null) => Promise<boolean>;
   onSetFavorite: (sessions: SavedSession[], favorite: boolean) => void | Promise<void>;
   onDeleteSessions: (sessions: SavedSession[]) => void | Promise<void>;
   onBatchEdit: (sessions: SavedSession[]) => void;
@@ -58,7 +60,6 @@ type ContextTarget =
   | { type: "session"; session: SavedSession; x: number; y: number }
   | { type: "group"; group: SessionGroup; x: number; y: number };
 
-const SESSION_DRAG_TYPE = "application/x-xsh-session";
 const SIDEBAR_WIDTH_STORAGE_KEY = "xsh.session-sidebar.width";
 const MIN_SIDEBAR_WIDTH = 190;
 const MAX_SIDEBAR_WIDTH = 360;
@@ -83,6 +84,7 @@ export function SessionSidebar({
   onToggleFavorite,
   onDeleteSession,
   onMoveSessions,
+  onMoveGroup,
   onSetFavorite,
   onDeleteSessions,
   onBatchEdit,
@@ -95,14 +97,11 @@ export function SessionSidebar({
   // sync and persists, so the setter-free state below never needs updating.
   const [recentSessions] = useState<Record<string, number>>(loadRecentSessions);
   const [contextTarget, setContextTarget] = useState<ContextTarget | null>(null);
-  const [draggedSessionId, setDraggedSessionId] = useState<string | null>(null);
-  const [draggedSessionIds, setDraggedSessionIds] = useState<Set<string>>(new Set());
-  const [dragOverGroupId, setDragOverGroupId] = useState<string | null>(null);
+  const [moveSource, setMoveSource] = useState<MoveSource | null>(null);
   const [selectedSessionIds, setSelectedSessionIds] = useState<Set<string>>(new Set());
   const selectionAnchor = useRef<HTMLButtonElement | null>(null);
   const [multiSelectMode, setMultiSelectMode] = useState(false);
   const shortcutsId = useId();
-  const [batchGroupId, setBatchGroupId] = useState("");
   const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth);
   const [isResizing, setIsResizing] = useState(false);
   const [dragFeedback, setDragFeedback] = useState<string | null>(null);
@@ -112,11 +111,6 @@ export function SessionSidebar({
   const [collapsed, setCollapsed] = useState<Set<string>>(loadCollapsedGroups);
   const searchRef = useRef<HTMLInputElement>(null);
   const treeRef = useRef<HTMLDivElement>(null);
-  const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
-  const pointerDraggedSessionIdsRef = useRef<string[]>([]);
-  const pointerDragActiveRef = useRef(false);
-  const suppressNextClickRef = useRef(false);
-  const suppressNextGroupClickRef = useRef(false);
   const resizeStartRef = useRef<{ x: number; width: number } | null>(null);
   const resizeWidthRef = useRef<number | null>(null);
   const asideRef = useRef<HTMLElement | null>(null);
@@ -162,24 +156,6 @@ export function SessionSidebar({
     const validIds = new Set(sessions.map((session) => session.id));
     setSelectedSessionIds((current) => new Set([...current].filter((id) => validIds.has(id))));
   }, [sessions]);
-
-  useEffect(() => {
-    const cancelPointerDrag = () => {
-      if (!pointerStartRef.current && !pointerDragActiveRef.current) return;
-      pointerStartRef.current = null;
-      pointerDraggedSessionIdsRef.current = [];
-      pointerDragActiveRef.current = false;
-      suppressNextClickRef.current = false;
-      suppressNextGroupClickRef.current = false;
-      setDraggedSessionId(null);
-      setDraggedSessionIds(new Set());
-      setDragOverGroupId(null);
-    };
-    window.addEventListener("pointercancel", cancelPointerDrag);
-    return () => {
-      window.removeEventListener("pointercancel", cancelPointerDrag);
-    };
-  }, []);
 
   useEffect(() => () => {
     if (dragFeedbackTimerRef.current !== null) {
@@ -232,9 +208,15 @@ export function SessionSidebar({
     setContextTarget({ type: "sidebar", x: event.clientX, y: event.clientY });
   };
 
-  const showSessionMenu = (event: React.MouseEvent, session: SavedSession) => {
+  const showSessionMenu = (event: React.MouseEvent<HTMLButtonElement>, session: SavedSession) => {
     event.preventDefault();
     event.stopPropagation();
+    // Some WebViews also dispatch contextmenu for a modified primary click.
+    if (event.button === 0 && (event.ctrlKey || event.metaKey)) return;
+    if (IS_MACOS && event.ctrlKey && event.button === 2) {
+      handleSessionClick(event, session);
+      return;
+    }
     setContextTarget({ type: "session", session, x: event.clientX, y: event.clientY });
   };
 
@@ -242,30 +224,6 @@ export function SessionSidebar({
     event.preventDefault();
     event.stopPropagation();
     setContextTarget({ type: "group", group, x: event.clientX, y: event.clientY });
-  };
-
-  const readDraggedSessionIds = (event: React.DragEvent) => {
-    const customRaw = event.dataTransfer.getData(SESSION_DRAG_TYPE);
-    const plainRaw = event.dataTransfer.getData("text/plain");
-    const raw = customRaw || (plainRaw.startsWith("xsh-session:") ? plainRaw.slice("xsh-session:".length) : "");
-    if (!raw) return [];
-    try {
-      const ids = JSON.parse(raw);
-      return Array.isArray(ids) && ids.every((id) => typeof id === "string") ? ids : [];
-    } catch {
-      return raw ? [raw] : [];
-    }
-  };
-
-  const isSessionDrag = (event: React.DragEvent) =>
-    event.dataTransfer.types.includes(SESSION_DRAG_TYPE)
-    || event.dataTransfer.types.includes("text/plain")
-    && event.dataTransfer.getData("text/plain").startsWith("xsh-session:");
-
-  const resetDragState = () => {
-    setDraggedSessionId(null);
-    setDraggedSessionIds(new Set());
-    setDragOverGroupId(null);
   };
 
   const setDropFeedback = (message: string) => {
@@ -279,145 +237,37 @@ export function SessionSidebar({
     }, 1800);
   };
 
-  const dropGroupIdAtPoint = (x: number, y: number): string | undefined => {
-    const element = document.elementFromPoint(x, y);
-    const target = element?.closest<HTMLElement>("[data-xsh-drop-group]");
-    if (!target) return undefined;
-    return target.dataset.xshDropGroup;
-  };
-
-  const moveSessions = async (moving: SavedSession[], groupId: string | null) => {
-    const atDestination = await onMoveSessions(moving, groupId);
-    setSelectedSessionIds(current => new Set([...current].filter(id => !atDestination.has(id))));
-    const anchorId = selectionAnchor.current?.dataset.sessionId;
-    if (anchorId && atDestination.has(anchorId)) selectionAnchor.current = null;
-    return atDestination;
-  };
-
-  const moveSessionIds = async (draggedIds: string[], groupId: string | null) => {
-    const movingIds = draggedIds.length > 0 ? draggedIds : [...draggedSessionIds];
-    const moving = sessions.filter((candidate) => movingIds.includes(candidate.id));
-    const changed = moving.filter((session) => session.groupId !== groupId);
-    resetDragState();
-    if (changed.length === 0) return;
-    const atDestination = await moveSessions(moving, groupId);
-    if (atDestination.size === moving.length) {
-      const destination = groupId
-        ? groups.find((group) => group.id === groupId)?.name ?? "目录"
-        : "未分类";
-      setDropFeedback(`${changed.length} 个会话已移动到「${destination}」`);
-    }
-  };
-
-  // The handlers are rebuilt each render so they always see the latest
-  // groups/sessions and App-provided callbacks; the window listeners attach
-  // once and dispatch through refs instead of churning on every parent
-  // render.
-  const handleWindowPointerMove = (event: PointerEvent) => {
-    const start = pointerStartRef.current;
-    if (!start) return;
-    if (!pointerDragActiveRef.current) {
-      if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 6) return;
-      pointerDragActiveRef.current = true;
-      suppressNextClickRef.current = true;
-      const movingIds = pointerDraggedSessionIdsRef.current;
-      setDraggedSessionId(movingIds[0] ?? null);
-      setDraggedSessionIds(new Set(movingIds));
-    }
-    const targetGroupId = dropGroupIdAtPoint(event.clientX, event.clientY);
-    if (targetGroupId !== undefined) setDragOverGroupId(targetGroupId);
-    else setDragOverGroupId(null);
-  };
-
-  const handleWindowPointerUp = (event: PointerEvent) => {
-    if (!pointerDragActiveRef.current) {
-      finishPointerDrag();
-      return;
-    }
-    const targetGroupKey = dropGroupIdAtPoint(event.clientX, event.clientY);
-    if (targetGroupKey !== undefined) {
-      suppressNextGroupClickRef.current = Boolean(
-        (event.target as HTMLElement | null)?.closest?.(".group-toggle"),
-      );
-      suppressNextClickRef.current = false;
-      void moveSessionIds(
-        pointerDraggedSessionIdsRef.current,
-        targetGroupKey === "__ungrouped__" ? null : targetGroupKey,
-      );
+  const moveTo = async (source: MoveSource, groupId: string | null) => {
+    const destination = groups.find(group => group.id === groupId);
+    if (groupId && !destination) return;
+    const path = destination ? groupPathLabel(destination, groups) : null;
+    if (source.kind === "group") {
+      if (!await onMoveGroup(source.group, groupId)) return;
+      setDropFeedback(`目录已移到「${path ?? "根目录"}」`);
     } else {
-      resetDragState();
+      const moving = source.sessions;
+      const atDestination = await onMoveSessions(moving, groupId);
+      setSelectedSessionIds(current => new Set([...current].filter(id => !atDestination.has(id))));
+      const anchorId = selectionAnchor.current?.dataset.sessionId;
+      if (anchorId && atDestination.has(anchorId)) selectionAnchor.current = null;
+      if (!atDestination.size) return;
+      const changed = moving.filter(session => session.groupId !== groupId);
+      if (changed.length && atDestination.size === moving.length) {
+        setDropFeedback(`${changed.length} 个会话已移到「${path ?? "未分类"}」`);
+      }
     }
-    finishPointerDrag();
+    if (destination) {
+      setCollapsed(current => {
+        const next = new Set(current);
+        for (const group of groupPath(destination, groups)) next.delete(group.id);
+        return next.size === current.size ? current : next;
+      });
+    }
   };
 
-  const windowPointerHandlersRef = useRef({
-    move: handleWindowPointerMove,
-    up: handleWindowPointerUp,
-  });
-  useEffect(() => {
-    windowPointerHandlersRef.current = {
-      move: handleWindowPointerMove,
-      up: handleWindowPointerUp,
-    };
-  });
-  useEffect(() => {
-    const dispatchMove = (event: PointerEvent) => windowPointerHandlersRef.current.move(event);
-    const dispatchUp = (event: PointerEvent) => windowPointerHandlersRef.current.up(event);
-    window.addEventListener("pointermove", dispatchMove);
-    window.addEventListener("pointerup", dispatchUp);
-    return () => {
-      window.removeEventListener("pointermove", dispatchMove);
-      window.removeEventListener("pointerup", dispatchUp);
-    };
-  }, []);
-
-  const moveDraggedSession = (event: React.DragEvent, groupId: string | null) => {
-    if (!isSessionDrag(event) && draggedSessionId === null) return;
-    event.preventDefault();
-    event.stopPropagation();
-    void moveSessionIds(readDraggedSessionIds(event), groupId);
-  };
-
-  const handleGroupDragOver = (event: React.DragEvent, groupId: string) => {
-    if (!isSessionDrag(event) && draggedSessionId === null) return;
-    event.preventDefault();
-    event.stopPropagation();
-    event.dataTransfer.dropEffect = "move";
-    setDragOverGroupId(groupId);
-  };
-
-  const handleGroupDragEnter = (event: React.DragEvent, groupId: string) => {
-    if (!isSessionDrag(event) && draggedSessionId === null) return;
-    event.preventDefault();
-    event.stopPropagation();
-    setDragOverGroupId(groupId);
-  };
-
-  const beginPointerDrag = (event: React.PointerEvent, session: SavedSession) => {
-    if (event.button !== 0) return;
-    const movingIds = selectedSessionIds.has(session.id) && selectedSessionIds.size > 0
-      ? [...selectedSessionIds]
-      : [session.id];
-    pointerStartRef.current = { x: event.clientX, y: event.clientY };
-    pointerDraggedSessionIdsRef.current = movingIds;
-    pointerDragActiveRef.current = false;
-    suppressNextClickRef.current = false;
-    event.preventDefault();
-  };
-
-  const finishPointerDrag = () => {
-    pointerStartRef.current = null;
-    pointerDraggedSessionIdsRef.current = [];
-    pointerDragActiveRef.current = false;
-  };
-
-  const handlePointerDragEnter = (event: React.PointerEvent, groupId: string) => {
-    if (!pointerDragActiveRef.current) return;
-    event.preventDefault();
-    event.stopPropagation();
-    setDragOverGroupId(groupId);
-  };
-
+  const { dragging, begin, treeEvents, preview, rootTarget } = useSessionTreeDrag(groups, moveTo);
+  const draggedSessionIds = useMemo(() => new Set(dragging?.kind === "sessions"
+    ? dragging.sessions.map(session => session.id) : []), [dragging]);
   const selectedSessions = sessions.filter((session) => selectedSessionIds.has(session.id));
 
   const clearSelection = () => {
@@ -445,16 +295,6 @@ export function SessionSidebar({
     if (start < 0) { start = end; selectionAnchor.current = row; }
     const range = rows.slice(Math.min(start, end), Math.max(start, end) + 1).map(item => item.dataset.sessionId!);
     setSelectedSessionIds(current => new Set(additive ? [...current, ...range] : range));
-  };
-
-  const handleGroupClick = (event: React.MouseEvent, groupId: string) => {
-    if (suppressNextGroupClickRef.current) {
-      event.preventDefault();
-      event.stopPropagation();
-      suppressNextGroupClickRef.current = false;
-      return;
-    }
-    toggleGroup(groupId);
   };
 
   const handleSidebarResizePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -564,11 +404,6 @@ export function SessionSidebar({
   };
 
   const handleSessionClick = (event: React.MouseEvent<HTMLButtonElement>, session: SavedSession) => {
-    if (suppressNextClickRef.current) {
-      suppressNextClickRef.current = false;
-      event.preventDefault();
-      return;
-    }
     event.currentTarget.focus({ preventScroll: true });
     const additive = event.metaKey || event.ctrlKey;
     if (event.shiftKey) {
@@ -635,7 +470,7 @@ export function SessionSidebar({
       key={session.id}
       data-session-id={session.id}
       className={`session-row ${multiSelectMode ? "selecting" : ""} ${activeSessionId === session.id ? "active" : ""} ${isSelected ? "selected" : ""} ${draggedSessionIds.has(session.id) ? "dragging" : ""}`}
-      onPointerDown={(event) => beginPointerDrag(event, session)}
+      onPointerDown={event => begin(event, { kind: "sessions", sessions: isSelected ? selectedSessions : [session] })}
       onClick={(event) => handleSessionClick(event, session)}
       onDoubleClick={(event) => handleSessionDoubleClick(event, session)}
       onContextMenu={(event) => showSessionMenu(event, session)}
@@ -675,23 +510,15 @@ export function SessionSidebar({
     return (
       <div key={group.id} className="group-block" onContextMenu={(event) => showGroupMenu(event, group)}>
         <div
-          className={`group-row xsh-group-drop-target ${dragOverGroupId === group.id ? "drag-over" : ""}`}
+          className={`group-row ${dragging?.kind === "group" && dragging.group.id === group.id ? "dragging" : ""}`}
           data-xsh-drop-group={group.id}
-          onDragOver={(event) => handleGroupDragOver(event, group.id)}
-          onDragEnter={(event) => handleGroupDragEnter(event, group.id)}
-          onPointerEnter={(event) => handlePointerDragEnter(event, group.id)}
-          onDragLeave={() => setDragOverGroupId((current) => current === group.id ? null : current)}
-          onDrop={(event) => moveDraggedSession(event, group.id)}
         >
           <button
             className="group-toggle"
-            onClick={(event) => handleGroupClick(event, group.id)}
+            onPointerDown={event => begin(event, { kind: "group", group })}
+            onClick={() => toggleGroup(group.id)}
             aria-expanded={isExpanded}
             aria-label={`${isExpanded ? "折叠" : "展开"}目录 ${group.name}`}
-            onDragOver={(event) => handleGroupDragOver(event, group.id)}
-            onDragEnter={(event) => handleGroupDragEnter(event, group.id)}
-            onPointerEnter={(event) => handlePointerDragEnter(event, group.id)}
-            onDrop={(event) => moveDraggedSession(event, group.id)}
           >
             {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
             <Folder size={14} style={{ color: group.color ?? undefined }} />
@@ -712,14 +539,9 @@ export function SessionSidebar({
         </div>
         {isExpanded && (
           <div
-            className={`group-children xsh-group-drop-target ${dragOverGroupId === group.id ? "drag-over" : ""}`}
+            className="group-children"
             data-xsh-drop-group={group.id}
             style={depth > 2 ? { marginLeft: 0 } : undefined}
-            onDragOver={(event) => handleGroupDragOver(event, group.id)}
-            onDragEnter={(event) => handleGroupDragEnter(event, group.id)}
-            onPointerEnter={(event) => handlePointerDragEnter(event, group.id)}
-            onDragLeave={() => setDragOverGroupId((current) => current === group.id ? null : current)}
-            onDrop={(event) => moveDraggedSession(event, group.id)}
           >
             {children.map((child) => renderGroup(child, depth + 1))}
             {groupSessions.map((session) => sessionRow(session))}
@@ -744,9 +566,14 @@ export function SessionSidebar({
   } else if (contextTarget?.type === "session") {
     const session = contextTarget.session;
     const contextSelection = selectedSessionIds.has(session.id) ? selectedSessions : [session];
+    const moveItem = {
+      label: "移动到目录…",
+      onClick: () => setMoveSource({ kind: "sessions", sessions: contextSelection }),
+    };
     contextItems = contextSelection.length > 1
       ? [
           { label: `批量编辑选中的 ${contextSelection.length} 个会话`, onClick: () => { setContextTarget(null); onBatchEdit(contextSelection); } },
+          moveItem,
           { label: `收藏选中的 ${contextSelection.length} 个会话`, onClick: () => { setContextTarget(null); void onSetFavorite(contextSelection, true); } },
           { label: `取消收藏选中的 ${contextSelection.length} 个会话`, onClick: () => { setContextTarget(null); void onSetFavorite(contextSelection, false); } },
           { label: `删除选中的 ${contextSelection.length} 个会话`, onClick: () => { setContextTarget(null); void onDeleteSessions(contextSelection); }, danger: true, separatorBefore: true },
@@ -755,6 +582,7 @@ export function SessionSidebar({
           { label: "连接", onClick: () => { setContextTarget(null); onOpen(session); } },
           ...(session.kind === "wsl" ? [] : [{ label: "连接诊断", onClick: () => { setContextTarget(null); onDiagnose(session); } }]),
           { label: "编辑", onClick: () => { setContextTarget(null); onEdit(session); } },
+          moveItem,
           { label: "复制会话", onClick: () => { setContextTarget(null); onDuplicate(session); } },
           { label: session.favorite ? "取消收藏" : "加入收藏", onClick: () => { setContextTarget(null); onToggleFavorite(session); } },
           { label: "删除会话", onClick: () => { setContextTarget(null); onDeleteSession(session); }, danger: true, separatorBefore: true },
@@ -770,6 +598,7 @@ export function SessionSidebar({
         : []),
       { label: "新建子目录", onClick: () => onCreateGroup(group.id), separatorBefore: true },
       { label: "重命名目录", onClick: () => onRenameGroup(group) },
+      { label: "移动目录…", onClick: () => setMoveSource({ kind: "group", group }) },
       { label: "删除目录", onClick: () => onDeleteGroup(group), danger: true, separatorBefore: true },
     ];
   }
@@ -777,7 +606,7 @@ export function SessionSidebar({
   return (
     <aside
       ref={asideRef}
-      className={`session-sidebar host-library ${isResizing ? "resizing" : ""}`}
+      className={`session-sidebar host-library ${isResizing ? "resizing" : ""} ${dragging ? "moving" : ""}`}
       style={{ width: `${sidebarWidth}px` }}
       onKeyDown={handleSidebarKeyDown}
     >
@@ -800,19 +629,18 @@ export function SessionSidebar({
           />
           {query ? <button type="button" aria-label="清空会话搜索" onClick={() => { setQuery(""); clearSelection(); searchRef.current?.focus(); }}><X size={13} /></button> : <kbd aria-hidden="true">/</kbd>}
         </div>
-        {(multiSelectMode || selectedSessions.length > 0) && (
+        {multiSelectMode && (
           <div className="session-batch-toolbar" aria-label="会话批量操作">
             <strong role="status">{selectedSessions.length} 已选</strong>
             <button onClick={selectAllVisible} title="全选当前列表" aria-label="全选当前列表"><ListChecks size={13} /></button>
             <select
-              disabled={!selectedSessions.length} value={batchGroupId}
+              disabled={!selectedSessions.length} value=""
               title="批量移动到目录"
               aria-label="批量移动到目录"
               onChange={(event) => {
                 const value = event.target.value;
-                setBatchGroupId("");
                 if (!value) return;
-                void moveSessions(selectedSessions, value === "__ungrouped__" ? null : value);
+                void moveTo({ kind: "sessions", sessions: selectedSessions }, value === "__ungrouped__" ? null : value);
               }}
             >
               <option value="">移动到…</option>
@@ -823,11 +651,11 @@ export function SessionSidebar({
             <button disabled={!selectedSessions.length} onClick={() => void onSetFavorite(selectedSessions, true)} title="批量收藏" aria-label="批量收藏"><Star size={13} /></button>
             <button disabled={!selectedSessions.length} onClick={() => void onSetFavorite(selectedSessions, false)} title="批量取消收藏" aria-label="批量取消收藏"><Star size={13} fill="currentColor" /></button>
             <button className="danger" disabled={!selectedSessions.length} onClick={() => void onDeleteSessions(selectedSessions)} title="批量删除" aria-label="批量删除"><Trash2 size={13} /></button>
-            <button onClick={() => (multiSelectMode ? exitMultiSelectMode() : clearSelection())} title={multiSelectMode ? "退出多选（Esc）" : "清除选择"} aria-label={multiSelectMode ? "退出多选" : "清除选择"}><X size={13} /></button>
+            <button onClick={exitMultiSelectMode} title="退出多选（Esc）" aria-label="退出多选"><X size={13} /></button>
           </div>
         )}
       </div>
-      <div className="session-tree" ref={treeRef} tabIndex={0} aria-label="会话列表" onContextMenu={showSidebarMenu}>
+      <div className="session-tree" ref={treeRef} tabIndex={0} aria-label="会话列表" onContextMenu={showSidebarMenu} {...treeEvents}>
         {!normalizedQuery && favorites.length > 0 && (
           <section className="sidebar-section">
             <div className="sidebar-section-title">
@@ -855,35 +683,9 @@ export function SessionSidebar({
             {!normalizedQuery && <button type="button" onClick={() => onCreateGroup(null)} title="新建目录" aria-label="新建目录"><FolderPlus size={14} /></button>}
           </div>
           {normalizedQuery ? visibleSessions.map(sessionRow) : roots.map((group) => renderGroup(group))}
-          {!normalizedQuery && (ungrouped.length > 0 || draggedSessionId !== null) && (
-            <div
-              className={`ungrouped-block xsh-group-drop-target ${dragOverGroupId === "__ungrouped__" ? "drag-over" : ""}`}
-              data-xsh-drop-group="__ungrouped__"
-              onDragOver={(event) => {
-                if (!isSessionDrag(event) && draggedSessionId === null) return;
-                event.preventDefault();
-                event.stopPropagation();
-                event.dataTransfer.dropEffect = "move";
-                setDragOverGroupId("__ungrouped__");
-              }}
-              onDragEnter={(event) => {
-                if (!isSessionDrag(event) && draggedSessionId === null) return;
-                event.preventDefault();
-                setDragOverGroupId("__ungrouped__");
-              }}
-              onPointerEnter={(event) => handlePointerDragEnter(event, "__ungrouped__")}
-              onDragLeave={() => setDragOverGroupId((current) => current === "__ungrouped__" ? null : current)}
-              onDrop={(event) => moveDraggedSession(event, null)}
-            >
-              {(groups.length > 0 || draggedSessionId !== null) && <div
-                className="ungrouped-title"
-                onDragOver={(event) => handleGroupDragOver(event, "__ungrouped__")}
-                onDragEnter={(event) => handleGroupDragEnter(event, "__ungrouped__")}
-                onPointerEnter={(event) => handlePointerDragEnter(event, "__ungrouped__")}
-                onDrop={(event) => moveDraggedSession(event, null)}
-              >
-                未分类
-              </div>}
+          {!normalizedQuery && ungrouped.length > 0 && (
+            <div className="ungrouped-block">
+              {groups.length > 0 && <div className="ungrouped-title" data-xsh-drop-root="sessions">未分类</div>}
               {ungrouped.map((session) => sessionRow(session))}
             </div>
           )}
@@ -894,26 +696,44 @@ export function SessionSidebar({
           </div>}
         </section>
       </div>
-      <footer className={`sidebar-footer ${dragFeedback ? "has-feedback" : ""}`} aria-label="会话列表状态">
-        <div className="sidebar-summary" role="status">
-          {dragFeedback
-            ? <span className="sidebar-feedback" title={dragFeedback}>{dragFeedback}</span>
-            : <><strong>{visibleSessions.length}</strong>{visibleSessions.length !== sessions.length && <span className="sidebar-total">/ {sessions.length}</span>}<span>个会话</span>{selectedSessions.length > 0 && <span className="sidebar-selected-count">已选 {selectedSessions.length}</span>}</>}
-        </div>
-        {multiSelectMode
-          ? <button key="selection-done" type="button" className="sidebar-selection-done" onClick={exitMultiSelectMode}>完成</button>
-          : <button key="shortcuts" type="button" className="sidebar-shortcuts-toggle" popoverTarget={shortcutsId} aria-label="会话列表操作提示"><Keyboard size={15} /></button>}
+      <footer className="sidebar-footer" aria-label="会话列表状态" data-xsh-drop-root="all">
+        {dragging ? (
+          rootTarget
+            ? <span className="sidebar-root-target"><Folder size={14} />移到{rootTarget}</span>
+            : <span>拖到目录行，Esc 取消</span>
+        ) : (
+          <>
+            <div className="sidebar-summary" role="status">
+              {dragFeedback && !selectedSessions.length
+                ? <span className="sidebar-feedback" title={dragFeedback}>{dragFeedback}</span>
+                : <>
+                    <strong>{visibleSessions.length}</strong>
+                    {visibleSessions.length !== sessions.length && <span className="sidebar-total">/ {sessions.length}</span>}
+                    <span>个会话</span>
+                    {selectedSessions.length > 0 && <span className="sidebar-selected-count">已选 {selectedSessions.length}</span>}
+                  </>}
+            </div>
+            {multiSelectMode || selectedSessions.length > 0
+              ? <button type="button" className="sidebar-selection-done" onClick={exitMultiSelectMode} title="清除选择（Esc）">
+                  {multiSelectMode ? "完成" : "清除选择"}
+                </button>
+              : <button type="button" className="sidebar-shortcuts-toggle" popoverTarget={shortcutsId} aria-label="会话列表操作提示"><Keyboard size={15} /></button>}
+          </>
+        )}
         <div id={shortcutsId} popover="auto" className="sidebar-shortcuts-popover">
           <h3>会话列表操作</h3>
           <dl>
             <div><dt><kbd>{IS_MACOS ? "⌘" : "Ctrl"}</kbd> + 点击</dt><dd>选择多个会话</dd></div>
             <div><dt><kbd>Shift</kbd> + 点击</dt><dd>连续选择</dd></div>
             <div><dt>右键</dt><dd>连接与批量操作</dd></div>
-            <div><dt>拖动会话</dt><dd>移动到目录</dd></div>
+            <div><dt>拖动会话或目录</dt><dd>移入高亮的目录</dd></div>
+            <div><dt><kbd>Esc</kbd></dt><dd>取消拖动或选择</dd></div>
           </dl>
           <p>↑ ↓ 浏览，← → 折叠或展开目录，Enter 打开会话，/ 搜索。</p>
         </div>
       </footer>
+      {preview}
+      {moveSource && <SessionMoveDialog source={moveSource} groups={groups} onMove={moveTo} onClose={() => setMoveSource(null)} />}
       {contextTarget && (
         <ContextMenu
           x={contextTarget.x}
@@ -953,17 +773,7 @@ function loadSidebarWidth(): number {
 }
 
 function countGroupSessions(groupId: string, groups: SessionGroup[], sessions: SavedSession[]): number {
-  const included = new Set([groupId]);
-  let changed = true;
-  while (changed) {
-    changed = false;
-    groups.forEach((group) => {
-      if (group.parentId && included.has(group.parentId) && !included.has(group.id)) {
-        included.add(group.id);
-        changed = true;
-      }
-    });
-  }
+  const included = groupSubtreeIds(groupId, groups);
   return sessions.filter((session) => session.groupId && included.has(session.groupId)).length;
 }
 

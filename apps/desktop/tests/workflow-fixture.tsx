@@ -151,16 +151,28 @@ if (scenario === "workspace-tools") {
 }
 if (scenario === "session-moves") {
   Object.assign(Reflect.get(window, "__TAURI_INTERNALS__"), { metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } } });
-  api.listGroups = async () => [
+  let groups = [
     { id: "first", name: "生产", parentId: null },
     { id: "second", name: "测试", parentId: null },
     { id: "region", name: "华东", parentId: "first" },
     { id: "nested", name: "应用", parentId: "region" },
     { id: "other", name: "应用", parentId: "second" },
   ].map((group, sortOrder) => ({
-    ...group, color: null, sortOrder, createdAt: "", updatedAt: "",
+    ...group, color: group.id === "first" ? "#39b8d6" : null, sortOrder, createdAt: "", updatedAt: "",
   }));
-  let saved = ["a", "b", "c", "d"].map((id): SavedSession => ({ ...session, kind: "ssh", remoteDesktop: null, id, name: id }));
+  api.listGroups = async () => groups;
+  api.updateGroup = async (id, draft) => {
+    const updated = { ...draft, id, createdAt: "", updatedAt: "" };
+    groups = groups.map(item => item.id === id ? updated : item);
+    return updated;
+  };
+  let saved = ["a", "b", "c", "d"].map((id): SavedSession => ({
+    ...session, kind: "ssh", remoteDesktop: null, id, name: id,
+    ...(id === "d" ? {
+      kind: "ftp", port: 21, ftp: { passive: true, anonymous: true },
+      authentication: { type: "password", credentialRef: null },
+    } : {}),
+  }));
   api.listSessions = async () => saved;
   api.listSshAgentKeys = async () => [];
   api.createCredential = async () => "xsh-local/fixture-only";

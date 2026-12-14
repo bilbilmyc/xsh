@@ -1,17 +1,36 @@
 import type { SavedSession, SessionGroup } from "./types";
 
-export function groupPathLabel(group: SessionGroup, groups: SessionGroup[]): string {
-  const names = [group.name];
+export function groupSubtreeIds(groupId: string, groups: SessionGroup[]): Set<string> {
+  const children = new Map<string, string[]>();
+  for (const group of groups) {
+    if (!group.parentId) continue;
+    const siblings = children.get(group.parentId) ?? [];
+    siblings.push(group.id);
+    children.set(group.parentId, siblings);
+  }
+  const ids = new Set([groupId]);
+  for (const id of ids) {
+    for (const child of children.get(id) ?? []) ids.add(child);
+  }
+  return ids;
+}
+
+export function groupPath(group: SessionGroup, groups: SessionGroup[]): SessionGroup[] {
+  const path = [group];
   let parentId = group.parentId;
   const visited = new Set<string>([group.id]);
   while (parentId && !visited.has(parentId)) {
     visited.add(parentId);
     const parent = groups.find((candidate) => candidate.id === parentId);
     if (!parent) break;
-    names.unshift(parent.name);
+    path.unshift(parent);
     parentId = parent.parentId;
   }
-  return names.join(" / ");
+  return path;
+}
+
+export function groupPathLabel(group: SessionGroup, groups: SessionGroup[]): string {
+  return groupPath(group, groups).map(item => item.name).join(" / ");
 }
 
 export function sessionEndpoint(session: SavedSession): string {
