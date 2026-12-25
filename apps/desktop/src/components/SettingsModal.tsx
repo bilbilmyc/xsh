@@ -586,7 +586,7 @@ const SHORTCUTS = [
   { action: "新建会话", description: "保留远端 Ctrl+T 字符交换", keys: ["macOS ⌘T", "Windows Ctrl+Shift+T"] },
   { action: "关闭当前标签", description: "保留远端 Ctrl+W 删除前一个单词", keys: ["macOS ⌘W", "Windows Ctrl+Shift+W"] },
   { action: "发送快捷命令 1～9", description: "仅在用户为命令主动绑定后生效；保留远端 Ctrl+数字", keys: ["macOS ⌘1…9", "Windows Ctrl+Shift+1…9"] },
-  { action: "切换指定标签", description: "与快捷命令数字键分离", keys: ["macOS ⌘⌥1…9", "Windows Ctrl+Alt+1…9"] },
+  { action: "切换指定标签", description: "从左到右编号，Windows 也可用 Ctrl+Alt+1…9", keys: ["macOS ⌘⌥1…9", "Windows Alt+1…9"] },
   { action: "循环切换标签", description: "不会占用 macOS 的系统级 ⌘Tab", keys: ["macOS ⌘⇧[ / ]", "Windows Ctrl+Tab"] },
   { action: "复制当前连接", description: "为同一会话创建独立 SSH 连接", keys: ["macOS ⌘⇧D", "Windows Ctrl+Shift+D"] },
   { action: "重新连接", description: "重建当前标签的 SSH 连接，保留远端 Ctrl+R", keys: ["macOS ⌘⇧R", "Windows Ctrl+Shift+R"] },

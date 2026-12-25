@@ -61,7 +61,7 @@ import { loadCommandLibrary, saveCommandLibrary, type CommandSnippet } from "./c
 import { loadCommandHistory, recordCommandHistory, saveCommandHistory, type CommandHistoryEntry } from "./command-history";
 import { loadQuickCommandBar, saveQuickCommandBar, type QuickCommandItem } from "./quick-command-bar";
 import { applyPreferences, loadPreferences, savePreferences, toSftpTransferPolicy, type AppPreferences } from "./preferences";
-import { isMacOS, isWindows } from "./platform";
+import { IS_MACOS, isWindows, tabShortcutIndex } from "./platform";
 import { groupSubtreeIds, sessionEndpoint } from "./session-display";
 import {
   type NamedWorkspace,
@@ -308,7 +308,6 @@ type GroupEditorState =
 
 type PaneLayout = WorkspacePaneLayout;
 
-const IS_MACOS = isMacOS();
 const PANE_LAYOUT_STORAGE_KEY = "xsh.pane-layout.v1";
 const SPLIT_RATIO_STORAGE_KEY = "xsh.split-ratio.v1";
 const SIDEBAR_VISIBLE_STORAGE_KEY = "xsh.sidebar-visible.v1";
@@ -1727,7 +1726,8 @@ function App() {
       // remote shell unchanged. On Windows, high-conflict actions require
       // Ctrl+Shift to preserve Ctrl+T/W/B for readline, tmux, vim, and shells.
       const appModifier = IS_MACOS ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-      if (!appModifier) return;
+      const tabIndex = tabShortcutIndex(event);
+      if (!appModifier && tabIndex === null) return;
       const terminalHasFocus = event.target instanceof Element && event.target.closest(".terminal-pane") !== null;
       if (!IS_MACOS && preferences.terminalShortcutMode === "remote-first" && terminalHasFocus) return;
       const key = event.key.toLowerCase();
@@ -1738,6 +1738,15 @@ function App() {
         batchCommandVisible || transferManagerVisible || onboardingVisible || guideVisible || tabContextMenu !== null;
       if (hasOverlay) return;
 
+      if (tabIndex !== null) {
+        const target = event.target;
+        if (target instanceof HTMLElement && (target.isContentEditable || target.matches("input, select, textarea:not(.xterm-helper-textarea)"))) return;
+        const tab = tabs[tabIndex];
+        if (!tab || document.querySelector(".modal-backdrop")) return;
+        event.preventDefault();
+        focusTab(tab.id);
+        return;
+      }
       if (key === "k" && event.shiftKey && !event.altKey && !document.querySelector(".modal-backdrop")) {
         event.preventDefault();
         setPaletteVisible(true);
@@ -1762,13 +1771,6 @@ function App() {
       if (key === "w" && chromeShift && !event.altKey && activeTabId) {
         event.preventDefault();
         closeTab(activeTabId);
-        return;
-      }
-      if (/^[1-9]$/.test(key) && !event.shiftKey && event.altKey) {
-        const target = tabs[Number(key) - 1];
-        if (!target) return;
-        event.preventDefault();
-        focusTab(target.id);
         return;
       }
       if (key === "d" && event.shiftKey && !event.altKey && activeTabId) {
@@ -2031,6 +2033,7 @@ function App() {
         { label: "关闭全部标签", disabled: tabs.length === 0, onClick: closeAllTabsWithConfirm },
         ...tabs.slice(0, 10).map((tab, index) => ({
           label: `${index + 1}  ${getTabLabel(tab)}`,
+          shortcut: index < 9 ? `${IS_MACOS ? "⌘⌥" : "Alt+"}${index + 1}` : undefined,
           separatorBefore: index === 0,
           checked: tab.id === activeTabId,
           onClick: () => focusTab(tab.id),

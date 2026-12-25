@@ -984,6 +984,48 @@ with sync_playwright() as playwright:
         expect(divider).to_have_attribute("aria-orientation", "horizontal")
         assert page.evaluate("window.__qa.connections") == 2
 
+    def numbered_tab_shortcuts(page):
+        page.evaluate("""async () => {
+            const { api } = await import('/src/api.ts');
+            api.terminalWrite = async (id, text) => { window.__qa.writes.push({ id, text }); };
+        }""")
+        search = page.get_by_placeholder("搜索会话…")
+        tabs = page.locator(".terminal-tab")
+        terminal = page.locator(".terminal-pane.focused .xterm-helper-textarea")
+        for index in range(1, 6):
+            name = f"归档主机 {10 + index}"
+            search.fill(name)
+            page.locator(".session-sidebar .session-row").filter(has_text=name).first.dblclick()
+            expect(tabs.locator(".connection-dot.connected")).to_have_count(index)
+
+        expect(terminal).to_be_focused()
+        page.keyboard.down("Alt")
+        for digit in (1, 2, 3, 4, 5, 1):
+            page.keyboard.press(str(digit))
+            expect(tabs.nth(digit - 1)).to_have_attribute("aria-pressed", "true")
+            expect(terminal).to_be_focused()
+        page.keyboard.up("Alt")
+        page.keyboard.press("Control+Alt+2")
+        expect(tabs.nth(1)).to_have_attribute("aria-pressed", "true")
+        expect(terminal).to_be_focused()
+        page.keyboard.press("Alt+9")
+        expect(tabs.nth(1)).to_have_attribute("aria-pressed", "true")
+        assert page.evaluate("window.__qa.writes") == [], "tab shortcuts leaked into the PTY"
+
+        search.press("Alt+3")
+        expect(search).to_be_focused()
+        page.get_by_role("button", name="设置", exact=True).click()
+        page.get_by_role("button", name="快捷键", exact=True).click()
+        page.keyboard.press("Alt+4")
+        expect(tabs.nth(1)).to_have_attribute("aria-pressed", "true")
+        page.locator(".shortcut-mode-field select").select_option("remote-first")
+        page.get_by_role("button", name="保存并应用").click()
+        terminal.focus()
+        page.keyboard.press("Alt+1")
+        page.wait_for_function("window.__qa.writes.length > 0")
+        assert page.evaluate("window.__qa.writes") == [{"id": "ssh-2", "text": "\x1b1"}]
+        expect(tabs.nth(1)).to_have_attribute("aria-pressed", "true")
+
     def ordered_terminal_input(page):
         page.evaluate("""async () => {
             const {api} = await import('/src/api.ts');
@@ -1237,6 +1279,7 @@ with sync_playwright() as playwright:
     run("consecutive Ctrl selections move separate batches via dropdown", "session-moves", lambda page: consecutive_session_moves(page, False))
     run("consecutive Ctrl selections move separate batches via drag", "session-moves", lambda page: consecutive_session_moves(page, True))
     run("partial move keeps pending sessions selected for retry", "session-moves", retry_session_move)
+    run("Alt+digits switch tabs without sending input unless remote-first is enabled", "workspace-tools", numbered_tab_shortcuts)
     run("PTY writes remain ordered under IPC delay and discard queued input on reconnect", "workspace-tools", ordered_terminal_input)
     run("local command input stays responsive, bound to its connection and sends once", "workspace-tools", local_command_input)
     run("batch output, exit codes, unknown results and explicit retry selection", "workspace-tools", batch_results)

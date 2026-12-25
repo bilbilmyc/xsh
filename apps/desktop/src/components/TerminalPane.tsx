@@ -19,7 +19,7 @@ import type { AppPreferences } from "../preferences";
 import { isTerminalEvent, type SavedSession, type TerminalEvent } from "../types";
 import { decodeTerminalKeyMapping, normalizeTerminalCommand } from "../terminal-command";
 import { matchesTerminalShortcut, TerminalTriggerMatcher } from "../terminal-trigger";
-import { IS_MACOS } from "../platform";
+import { IS_MACOS, tabShortcutIndex } from "../platform";
 import { confirmDialog, hostKeyDialog } from "./DialogHost";
 import { BoundedSessionLogBuffer } from "../session-log-buffer";
 import { CumulativeTerminalOutputAcknowledger } from "../terminal-output-ack";
@@ -743,7 +743,8 @@ export function TerminalPane({
       const search = isSearchShortcut(event);
       const workspaceShortcut = event.shiftKey && !event.altKey && ["i", "k"].includes(event.key.toLowerCase())
         && (isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey);
-      if (workspaceShortcut && appShortcuts) return false;
+      // Let the window handler switch tabs before xterm turns Alt+digit into ESC + digit.
+      if (appShortcuts && (workspaceShortcut || tabShortcutIndex(event) !== null)) return false;
       if (event.key === "F1" && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey && preferencesRef.current.terminalShortcutMode !== "remote-first") return false;
       const zoomAction = getZoomAction(event);
       if (zoomAction) {

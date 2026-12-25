@@ -245,6 +245,7 @@ XSH 尽量不占用远端 Linux Shell、Vim、Emacs 和 tmux 常见的 `Ctrl` �
 
 - macOS：`⌘T` 新建标签、`⌘W` 关闭标签、`⌘B` 显示 / 隐藏侧栏
 - Windows：使用 `Ctrl+Shift` 作为工作区快捷键前缀，例如 `Ctrl+Shift+T/W/B`
+- 切换标签：Windows / Linux 按 `Alt+1`～`Alt+9`（也可用 `Ctrl+Alt+1`～`Ctrl+Alt+9`），macOS 按 `⌘⌥1`～`⌘⌥9`，按标签从左到右的顺序切换。
 - 分屏：macOS 使用 `⌘⌥V` / `⌘⌥J`，Windows 使用 `Ctrl+Alt+V` / `Ctrl+Alt+J`
 - 复制、粘贴、查找、命令中心和更多快捷键可在应用设置中查看
 
